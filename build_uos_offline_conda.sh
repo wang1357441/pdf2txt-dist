@@ -100,7 +100,6 @@ pyinstaller --noconfirm --clean \
     --hidden-import rapidocr_onnxruntime \
     --hidden-import cv2 \
     --hidden-import pypdfium2 \
-    --hidden-import secure_auth \
     --hidden-import cryptography \
     --exclude-module feedback \
     --exclude-module smtplib \
@@ -116,16 +115,16 @@ echo ""
 echo "==> 自检 1/2：扫描产物所有内嵌 .so 的最高 glibc 需求（必须全部 ≤ 2.28）"
 python3 _scan_glibc.py dist/PDFtoTXT_Secure 2.28
 
-echo "==> 自检 2/2：直接跑一次产物，确认能进到 Python 层（报“未授权”= 成功，崩溃 = 失败）"
+echo "==> 自检 2/2：直接跑一次产物，确认能进到 Python 层（退出码 2=协议未同意 或 0=正常，都算成功）"
 set +e
 ./dist/PDFtoTXT_Secure --headless 2>&1 | head -20
 rc=${PIPESTATUS[0]}
 set -e
 echo "  退出码 = $rc"
-if [ "$rc" -eq 3 ]; then
-    echo "  OK：退出码 3 = 已进入 Python、到达授权闸门（无授权正常拒绝），程序本体没坏"
+if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+    echo "  OK：已进入 Python 层（本版已去掉授权闸门），程序本体没坏"
 else
-    echo "  !! 警告：退出码 $rc 不是预期 3，请在日志里看是否 GLIBC/库缺失"
+    echo "  !! 警告：退出码 $rc 不是预期，请在日志里看是否 GLIBC/库缺失"
 fi
 
 echo ""

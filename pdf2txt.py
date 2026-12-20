@@ -55,8 +55,6 @@ if not OFFLINE_SECURE:
     from urllib.parse import urlparse
     import feedback  # 反馈模块：点「反馈」发邮件给作者 + 出错自动记录并询问是否发送
     import signing    # 签名模块：清单/名单验章（防仓库/代理/中间人篡改）
-import secure_auth  # 离线安全版：本机机器绑定授权（不联网）
-
 import pypdfium2 as pdfium
 from PIL import Image
 import numpy as np
@@ -1613,8 +1611,6 @@ def activation_required():
     """是否强制激活码：Windows 版要（商用授权）；UOS / Linux 版不要（作者约定免激活）。
 
     集中成一处开关，GUI 启动、点转换、无界面模式都看它，避免漏改某个口子。
-    例外：离线安全版（OFFLINE_SECURE）在 UOS 上也要「机器绑定授权」——这里返回 False
-    表示不用联网激活码，但离线授权由 secure_auth.check_authorization() 单独把关（见 main）。
     """
     return sys.platform.startswith("win")
 
@@ -3272,34 +3268,7 @@ def _write_boot_marker(argv):
         pass
 
 
-def _offline_auth_gate():
-    """离线安全版：启动第一道闸——验本机机器绑定授权，不过就拒绝运行、不进主界面。"""
-    ok, code, msg = secure_auth.check_authorization()
-    if ok:
-        return
-    # 用最朴素的方式告诉用户：把机器码发给作者换授权文件
-    detail = ("本机机器码：%s\n\n"
-              "本软件是离线安全版，需要授权文件才能运行。\n"
-              "请把上面这串机器码发给作者，拿到 PDFtoTXT.lic 后，\n"
-              "把它放到本程序同一个文件夹里，再重新打开。\n\n"
-              "原因：%s" % (code or "（读不到）", msg))
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showerror("未授权 · 无法运行", detail)
-        root.destroy()
-    except Exception:
-        sys.stderr.write("未授权 · 无法运行\n" + detail + "\n")
-    sys.exit(3)
-
-
 def main():
-    # ===== 离线安全版：第一道闸，验授权（在任何联网 / UI 之前）=====
-    if OFFLINE_SECURE:
-        _offline_auth_gate()
-
     if "--headless" in sys.argv:
         # 无界面模式同样需要先同意过协议（商用要求）
         if not _eula_is_accepted():
