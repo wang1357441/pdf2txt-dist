@@ -93,50 +93,8 @@ pyinstaller --noconfirm --clean \
 chmod 755 dist/PDFtoTXT 2>/dev/null || true
 
 echo ""
-echo "==> 自检 1/2：解包产物，扫描所有内嵌 .so 的最高 glibc 需求（必须全部 ≤ 2.28）"
-rm -rf PDFtoTXT_extracted
-python3 pyinstxtractor.py dist/PDFtoTXT > /tmp/pyinstxtractor.log 2>&1 || {
-  echo "  !! 解包失败（见 /tmp/pyinstxtractor.log）"; exit 1; }
-EXDIR="PDFtoTXT_extracted"
-python3 - "$EXDIR" <<'PY'
-import sys, os, subprocess
-exdir = sys.argv[1]
-def glibc_max(path):
-    try:
-        out = subprocess.check_output(["objdump", "-T", path], text=True, stderr=subprocess.DEVNULL)
-    except Exception:
-        return None
-    vers = set()
-    for line in out.splitlines():
-        for tok in line.split():
-            if tok.startswith("GLIBC_") and len(tok) > 6 and tok[6].isdigit():
-                vers.add(tok[6:])
-    return max(vers, key=lambda s: tuple(int(x) for x in s.split("."))) if vers else None
-def newer(a, b):
-    return tuple(int(x) for x in a.split(".")) > tuple(int(x) for x in b.split("."))
-bad, count, maxall = [], 0, "0.0"
-for root, dirs, files in os.walk(exdir):
-    for fn in files:
-        p = os.path.join(root, fn)
-        with open(p, "rb") as f:
-            if f.read(4) != b"\x7fELF":
-                continue
-        g = glibc_max(p)
-        if g is None:
-            continue
-        count += 1
-        rel = os.path.relpath(p, exdir)
-        if newer(g, "2.28"):
-            bad.append((rel, g))
-            print("  !! glibc-%s > 2.28 : %s" % (g, rel))
-        if newer(g, maxall):
-            maxall = g
-print("  共扫描 %d 个 ELF，全局最高 GLIBC 需求 = %s" % (count, maxall))
-if bad:
-    print("  !! 失败：%d 个内嵌库 glibc 需求 > 2.28，UOS 20 跑不起来" % len(bad))
-    sys.exit(1)
-print("  OK：所有内嵌库 glibc ≤ 2.28，UOS 20 可运行")
-PY
+echo "==> 自检 1/2：扫描产物所有内嵌 .so 的最高 glibc 需求（必须全部 ≤ 2.28）"
+python3 _scan_glibc.py dist/PDFtoTXT 2.28
 
 echo "==> 自检 2/2：直接跑一次产物，确认能进到 Python 层（报“未同意协议”= 成功，崩溃 = 失败）"
 set +e
