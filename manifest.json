@@ -1,28 +1,37 @@
 {
-  "version": "1.0.36",
-  "notes": "v1.0.36：修复「更新后新版本启动失败却没有自动回滚」的严重问题。更新助手现在会：① 复制完成后再次核对 sha256（挡住下载校验漏掉的损坏）；② 启动新版本后等它写“启动成功标记”（证明已越过 PyInstaller 自解压、真正进了程序），约 67 秒超时没出现标记（例如 zlib -3 解压失败根本起不来）就自动回滚到上一版本，并用旧版本上报 INSTALL_BOOT_FAILED 错误。只有“复制成功 + sha 对 + 新版本确实启动成功”三者都满足，才删除旧版本备份。64 位 / 32 位同步此修复。沿用老 CPU 兼容内核。",
-  "size": 112508670,
-  "url": "https://github.com/wang1357441/pdf2txt-dist/releases/tag/v1.0.36",
+  "version": "1.0.37",
+  "notes": "v1.0.37：① UOS/统信版免激活码，打开即用（Windows 仍需激活码）；② 修复 1.0.36 清单未签名导致「检查更新」失效的问题，本版清单已重新盖章；③ 64 位 / 32 位同步 1.0.36 的「更新失败自动回滚」修复；④ 同步最新源码到云端，确保 UOS 单文件也带免激活。",
+  "size": 112529942,
+  "url": "https://github.com/wang1357441/pdf2txt-dist/releases/tag/v1.0.37",
   "windows": {
     "urls": [
-      "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36/PDFtoTXT-x64.exe",
-      "https://gh-proxy.com/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36/PDFtoTXT-x64.exe",
-      "https://ghfast.top/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36/PDFtoTXT-x64.exe"
+      "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/PDFtoTXT.exe",
+      "https://gh-proxy.com/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/PDFtoTXT.exe",
+      "https://ghfast.top/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/PDFtoTXT.exe"
     ],
-    "url": "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36/PDFtoTXT-x64.exe",
-    "fallback": "https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36/PDFtoTXT-x64.exe",
-    "sha256": "7c9643306a08e736580b16946eb15e36ffb59f357ea688054441e68431f97972",
-    "size": 112508670
+    "url": "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/PDFtoTXT.exe",
+    "fallback": "https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/PDFtoTXT.exe",
+    "sha256": "b40d18ad86ba1549845d30640b6373298024c1ddc43c5221702893d3abbcd6fa",
+    "size": 112529942
   },
   "windows_x86": {
     "urls": [
-      "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36-x86/PDFtoTXT-x86.exe",
-      "https://gh-proxy.com/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36-x86/PDFtoTXT-x86.exe",
-      "https://ghfast.top/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36-x86/PDFtoTXT-x86.exe"
+      "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37-x86/PDFtoTXT-x86.exe",
+      "https://gh-proxy.com/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37-x86/PDFtoTXT-x86.exe",
+      "https://ghfast.top/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37-x86/PDFtoTXT-x86.exe"
     ],
-    "url": "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36-x86/PDFtoTXT-x86.exe",
-    "fallback": "https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.36-x86/PDFtoTXT-x86.exe",
-    "sha256": "79dbb50b6f597a457e31743698d3da5babaa158a429af03a0669482e065376ae",
-    "size": 92271387
-  }
+    "url": "https://ghproxy.net/https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37-x86/PDFtoTXT-x86.exe",
+    "fallback": "https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37-x86/PDFtoTXT-x86.exe",
+    "sha256": "de00ad477bbb377081a7e05564c0bb3984e8a628f75022f718bb84922aaffe67",
+    "size": 92309122
+  },
+  "linux": {
+    "source": {
+      "url": "https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/pdf2txt_source.tar.gz",
+      "sha256": "7d1d22faabed35161a630ec7d853e675438e472a409f06fc5d58ce584f1e467d",
+      "size": 65190
+    }
+  },
+  "signature": "gSNZQI/aFz1hFzEFrGk1KTUwPQjd3X25Lstvn7s5eQyPLOmmgSgYtr42QYU6A6GGU7pJbdO21/zwpyDZWh7xCw==",
+  "key_id": "default"
 }
