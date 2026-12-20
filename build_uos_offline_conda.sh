@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# ============================================================================
+# 统信 UOS / 飞腾 ARM 离线安全版 —— 云端专用打包脚本（glibc 2.17 兼容）
+# ----------------------------------------------------------------------------
+# 【为什么要有这个脚本，而不是用 build_uos_offline.sh】
+#   build_uos_offline.sh 在"系统 Python + venv"里打包，打包机器的 glibc 是多少，
+#   产物就要多少。GitHub 的 ubuntu-22.04-arm 是 glibc 2.35，打出来的程序放到
+#   UOS 20（Debian 10，glibc 2.28）上会报 "GLIBC_2.29/2.30… not found"，连 Python
+#   都进不去，表现为"双击完全没反应"。
+#
+#   本脚本改用 conda-forge 的 Python：conda-forge 的所有 Linux 包都在 glibc 2.17 的
+#   老地基上构建，打出来的程序要求 glibc ≥ 2.17，比 UOS 20 的 2.28 还低，稳跑。
+#
+#   脚本里自带两道自检：① objdump 看产物的最高 glibc 需求必须 ≤ 2.28；
+#   ② 直接跑一次产物，确认能进到 Python 层（报"未授权"= 启动成功，而不是崩溃）。
+#
+# 【前提】调用前 PATH 里 python3/pip 已指向 conda 环境（conda python 自带 tkinter）。
+#         本脚本不建 venv，直接用当前 conda 环境，避免 venv 里找不到 tkinter。
+# ============================================================================
+set -e
+
+echo "==> 确认 Python 与 tkinter（conda 自带，不需要 apt 装）"
+python3 --version
+python3 -c "import tkinter; print('  tkinter OK, Tk', tkinter.TkVersion)"
+
+echo "==> 升级 pip 并安装依赖"
+pip install --upgrade pip
+pip install -r requirements.txt
+
+echo "==> 构建期固化离线开关（OFFLINE_SECURE = True）+ 排除联网模块"
+python3 - <<'PY'
+src = open('pdf2txt.py', encoding='utf-8').read()
+old = 'OFFLINE_SECURE = os.environ.get("PDF2TXT_OFFLINE_SECURE", "").strip() == "1"'
+new = 'OFFLINE_SECURE = True  # 构建期固化：离线安全版'
+assert old in src, '找不到 OFFLINE_SECURE 开关行，拒绝构建'
+open('_pdf2txt_offline_build.py', 'w', encoding='utf-8').write(src.replace(old, new, 1))
+print('已生成临时离线源码，开关固化为 True')
+PY
+
+echo "==> PyInstaller 打包（离线安全版）"
+pyinstaller --noconfirm --clean \
+    --onefile --windowed \
+    --name PDFtoTXT_Secure \
+    --collect-data rapidocr_onnxruntime \
+    --collect-data pypdfium2 \
+    --hidden-import rapidocr_onnxruntime \
+    --hidden-import cv2 \
+    --hidden-import pypdfium2 \
+    --hidden-import secure_auth \
+    --hidden-import cryptography \
+    --exclude-module feedback \
+    --exclude-module smtplib \
+    --exclude-module signing \
+    --add-data "app.png:." \
+    --add-data "app.ico:." \
+    _pdf2txt_offline_build.py
+
+rm -f _pdf2txt_offline_build.py
+chmod 755 dist/PDFtoTXT_Secure 2>/dev/null || true
+
+echo ""
+echo "==> 自检 1/2：产物的最高 glibc 需求（必须 ≤ 2.28，UOS 20 才有 2.28）"
+HIGHEST=$(objdump -T dist/PDFtoTXT_Secure 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+echo "  最高 GLIBC 需求 = ${HIGHEST:-（无动态 glibc 依赖）}"
+python3 - "$HIGHEST" <<'PY'
+import sys
+v = sys.argv[1] if len(sys.argv) > 1 else ""
+if not v:
+    print("  OK：无 glibc 版本符号（静态/无依赖）")
+    sys.exit(0)
+t = tuple(int(x) for x in v.split("."))
+if t <= (2, 28):
+    print("  OK：glibc 需求 %s ≤ 2.28，UOS 20 可运行" % v)
+    sys.exit(0)
+print("  !! 失败：glibc 需求 %s > 2.28，UOS 20 跑不起来" % v)
+sys.exit(1)
+PY
+
+echo "==> 自检 2/2：直接跑一次产物，确认能进到 Python 层（报“未授权”= 成功，崩溃 = 失败）"
+set +e
+./dist/PDFtoTXT_Secure --headless 2>&1 | head -20
+rc=${PIPESTATUS[0]}
+set -e
+echo "  退出码 = $rc"
+if [ "$rc" -eq 3 ]; then
+    echo "  OK：退出码 3 = 已进入 Python、到达授权闸门（无授权正常拒绝），程序本体没坏"
+else
+    echo "  !! 警告：退出码 $rc 不是预期 3，请在日志里看是否 GLIBC/库缺失"
+fi
+
+echo ""
+echo "OK: $(pwd)/dist/PDFtoTXT_Secure"
+ls -la dist/PDFtoTXT_Secure

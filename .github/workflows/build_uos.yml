@@ -1,10 +1,8 @@
 name: Build UOS (aarch64) single file
 
 # 每次发版（或在 Actions 页面手动点一下）自动在 GitHub 原生 ARM 机器（ubuntu-22.04-arm）上
-# 直接打出「统信 UOS / 鲲鹏」能运行的单个文件 PDFtoTXT_linux_aarch64，
-# 上传到 Release 并写进更新清单，让 UOS 版也能「手动点击自动更新」。
-# 用原生 ARM 机器，不再靠 QEMU 模拟，速度快 5~10 倍。
-# 这样作者/用户都不用在自己的 UOS 上手动 build 了。
+# 打出「统信 UOS / 鲲鹏」能运行的单个文件 PDFtoTXT_linux_aarch64。
+# 用 conda-forge 的 Python（glibc 2.17 地基）打包，保证产物在 UOS 20（glibc 2.28）上能跑。
 
 on:
   release:
@@ -21,21 +19,32 @@ permissions:
 
 jobs:
   build-uos:
-    # 原生 ARM64 机器：真芯片，不模拟，比 QEMU 快 5~10 倍。公开仓库免费可用。
-    # 用 22.04 而不是 24.04：22.04 自带 Python 3.10，能满足依赖里
-    # rapidocr_onnxruntime==1.3.4（要求 Python<3.12）的安装条件。
+    # 原生 ARM64 机器：真芯片，不模拟，比 QEMU 快 5~10 倍。
     runs-on: ubuntu-22.04-arm
 
     steps:
-      # 总是从 main 取代码构建：main 上始终含完整源码（发布时 manifest 先提交到 main，
-      # 所以 main 的代码就等于当次发布的代码）。如果改成按 tag 取，老 tag 可能早于源码入库而缺文件。
+      # 总是从 main 取代码构建。
       - name: 拉代码
         uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: 在 ARM 机器上打包出单个文件
-        run: bash build_uos.sh
+      # 关键：用 conda-forge 的 Python 打包（glibc 2.17），而不是系统 Python（glibc 2.35）。
+      - name: 安装 Miniforge
+        run: |
+          curl -fsSL -o /tmp/miniforge.sh \
+            https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-aarch64.sh
+          bash /tmp/miniforge.sh -b -p "$HOME/conda"
+          "$HOME/conda/bin/conda" --version
+
+      - name: 装 Python 3.10 + tkinter
+        run: |
+          "$HOME/conda/bin/conda" install -y -c conda-forge python=3.10 tk
+
+      - name: 在 ARM 机器上打包出单个文件（含 glibc 自检）
+        run: |
+          export PATH="$HOME/conda/bin:$PATH"
+          bash build_uos_conda.sh
 
       - name: 上传到 Release 并补清单
         env:

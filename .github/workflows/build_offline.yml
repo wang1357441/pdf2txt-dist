@@ -1,8 +1,10 @@
-name: Build UOS Offline Secure (aarch64)
+name: Build UOS Offline Secure (aarch64, glibc-2.17)
 
 # 涉密离线安全版的【独立构建通道】，与普通版完全隔离：
 #   * 只在 Actions 页面手动触发（workflow_dispatch），不随 release 自动跑；
 #   * 从 main 拉源码（含 OFFLINE_SECURE 开关 + secure_auth.py，均无私钥）；
+#   * 用 conda-forge 的 Python（glibc 2.17 地基）打包，保证产物在 UOS 20（glibc 2.28）上能跑
+#     —— 这是修掉「双击完全没反应/GLIBC 找不到」的关键；
 #   * 产物只作为 Actions artifact 上传（仅仓库主人可下载），
 #     绝不进公开 Release、绝不改 manifest.json；
 #   * 签名私钥从不入库，授权文件在作者本地签发。
@@ -21,8 +23,23 @@ jobs:
         with:
           ref: main
 
-      - name: 构建离线安全版单文件
-        run: bash build_uos_offline.sh
+      # 关键：用 conda-forge 的 Python 打包（glibc 2.17 地基），
+      # 而不是 ubuntu-22.04 自带的系统 Python（glibc 2.35，UOS 20 跑不了）。
+      - name: 安装 Miniforge（自带 conda）
+        run: |
+          curl -fsSL -o /tmp/miniforge.sh \
+            https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-aarch64.sh
+          bash /tmp/miniforge.sh -b -p "$HOME/conda"
+          "$HOME/conda/bin/conda" --version
+
+      - name: 装 Python 3.10 + tkinter（conda 自带 tk，glibc 2.17 兼容）
+        run: |
+          "$HOME/conda/bin/conda" install -y -c conda-forge python=3.10 tk
+
+      - name: 构建离线安全版单文件（含 glibc 自检 + 启动自检）
+        run: |
+          export PATH="$HOME/conda/bin:$PATH"
+          bash build_uos_offline_conda.sh
 
       - name: 体积守卫
         run: |
