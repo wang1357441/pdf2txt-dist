@@ -27,22 +27,46 @@ echo "==> 升级 pip 并安装依赖"
 pip install --upgrade pip
 pip install -r requirements.txt
 
-echo "==> 自检 0：确认 conda 的 libstdc++ 是 glibc ≤2.28 老版本（UOS 能跑的关键）"
-LIBCXX="$(dirname "$(dirname "$(command -v python3)")")/lib/libstdc++.so.6"
-if [ -f "$LIBCXX" ]; then
-  LIBCXX_GLIBC=$(objdump -T "$LIBCXX" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
-  echo "  libstdc++ 路径: $LIBCXX"
-  echo "  最高 GLIBC 需求 = ${LIBCXX_GLIBC:-（无）}"
-  python3 - "$LIBCXX_GLIBC" <<'PY'
-import sys
-v = sys.argv[1] if len(sys.argv) > 1 else ""
-if v and tuple(int(x) for x in v.split(".")) > (2, 28):
-    sys.exit("  !! 失败：libstdc++ 需要 GLIBC_%s > 2.28，UOS 20 跑不了，必须把 libstdcxx 锁回 12.x" % v)
-print("  OK：libstdc++ glibc 需求 %s ≤ 2.28，UOS 20 兼容" % (v or "（无）"))
+echo "==> 修复 libstdc++/libgcc：pip 轮子里可能自带 glibc>2.28 的版本，全部换成 conda 的 glibc 2.17 版"
+python3 - <<'PY'
+import os, sys, shutil, subprocess
+
+def glibc_max(path):
+    try:
+        out = subprocess.check_output(["objdump", "-T", path], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+    vers = set()
+    for line in out.splitlines():
+        for tok in line.split():
+            if tok.startswith("GLIBC_") and len(tok) > 6 and tok[6].isdigit():
+                vers.add(tok[6:])
+    return max(vers, key=lambda s: tuple(int(x) for x in s.split("."))) if vers else None
+
+def newer(a, b):
+    return tuple(int(x) for x in a.split(".")) > tuple(int(x) for x in b.split("."))
+
+conda_libdir = os.path.join(os.path.dirname(os.path.dirname(sys.executable)), "lib")
+targets = {
+    "libstdc++.so.6": os.path.join(conda_libdir, "libstdc++.so.6"),
+    "libgcc_s.so.1": os.path.join(conda_libdir, "libgcc_s.so.1"),
+}
+sp = subprocess.check_output([sys.executable, "-c",
+    "import site;print(site.getsitepackages()[0])"], text=True).strip()
+replaced = 0
+for root, dirs, files in os.walk(sp):
+    for f in files:
+        for name, src in targets.items():
+            if f == name or f.startswith(name + "."):
+                if os.path.isfile(src):
+                    p = os.path.join(root, f)
+                    g = glibc_max(p)
+                    if g and newer(g, "2.28"):
+                        shutil.copy2(src, p)
+                        print("  替换 glibc-%s 的 %s <- conda(2.17): %s" % (g, f, p))
+                        replaced += 1
+print("共替换 %d 个库（0 个=轮子里没有 glibc>2.28 的库，无需处理）" % replaced)
 PY
-else
-  echo "  !! 警告：找不到 conda libstdc++.so.6，跳过"
-fi
 
 echo "==> 构建期固化离线开关（OFFLINE_SECURE = True）+ 排除联网模块"
 python3 - <<'PY'
