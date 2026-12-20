@@ -32,13 +32,16 @@ jobs:
           bash /tmp/miniforge.sh -b -p "$HOME/conda"
           "$HOME/conda/bin/conda" --version
 
-      - name: 装 Python 3.11 + tkinter（conda 自带 tk；3.11 才能配最新 pip）
+      - name: 装 Python 3.11 + tkinter + X11 库
         run: |
           # 关键：用 CONDA_OVERRIDE_GLIBC=2.17 把 __glibc 虚拟包压到 2.17，
           # 强制 conda 只挑 glibc-2.17 兼容的旧构建（python/tk/libgcc/libstdcxx 全是老版本）。
           # 否则新版 conda-forge（glibc 2.33 基线）打出来的程序，在 UOS 20（glibc 2.28）
           # 上 import tkinter 时直接 ImportError: GLIBC_2.33 not found。
-          CONDA_OVERRIDE_GLIBC=2.17 "$HOME/conda/bin/conda" install -y -c conda-forge python=3.11 tk
+          # 额外装 xorg-libx11：tk 图形界面要 libX11/libXau，conda 提供 2.17 版；
+          # 否则 PyInstaller 会把系统 /usr/lib 的 libX11（glibc 2.34）打进产物。
+          CONDA_OVERRIDE_GLIBC=2.17 "$HOME/conda/bin/conda" install -y -c conda-forge \
+            python=3.11 tk xorg-libx11 xorg-libxau xorg-libxcb xorg-libxdmcp xorg-libxext
 
       - name: 构建离线安全版单文件（含 glibc 自检 + 启动自检）
         run: |

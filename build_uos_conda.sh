@@ -13,6 +13,14 @@
 # ============================================================================
 set -e
 
+# ===== 关键修复 1：让 PyInstaller 从 conda 的 lib 目录解析共享库依赖 =====
+# conda-forge 的 libstdc++/libgcc/openssl 等全是 glibc 2.17 地基；系统 /usr/lib 里的是
+# glibc 2.34/2.35。若不设 LD_LIBRARY_PATH，PyInstaller 会去系统路径找依赖，把高 glibc 库
+# 打进产物，导致 UOS 20（glibc 2.28）报 "GLIBC_2.33/2.34 not found"。
+CONDA_LIB="$(python3 -c 'import sys,os;print(os.path.join(os.path.dirname(os.path.dirname(sys.executable)),"lib"))')"
+export LD_LIBRARY_PATH="$CONDA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+echo "==> LD_LIBRARY_PATH 已指向 conda lib: $CONDA_LIB"
+
 echo "==> 确认 Python 与 tkinter（conda 自带，不需要 apt 装）"
 python3 --version
 python3 -c "import tkinter; print('  tkinter OK, Tk', tkinter.TkVersion)"
@@ -20,6 +28,11 @@ python3 -c "import tkinter; print('  tkinter OK, Tk', tkinter.TkVersion)"
 echo "==> 升级 pip 并安装依赖"
 pip install --upgrade pip
 pip install -r requirements.txt
+
+# ===== 关键修复 2：卸载 rapidocr 连带装的 opencv-python（完整版，含 Qt5）=====
+# rapidocr_onnxruntime 依赖 opencv-python（完整版，自带 Qt5），Qt5 会拖进系统 glib/ICE/SM 等
+# 高 glibc 库。本项目纯 OCR 只用 cv2 做图像处理、不调用 cv2.imshow，headless 版完全够用。
+pip uninstall -y opencv-python || true
 
 echo "==> 修复 libstdc++/libgcc：pip 轮子里可能自带 glibc>2.28 的版本，全部换成 conda 的 glibc 2.17 版"
 python3 - <<'PY'
@@ -80,21 +93,49 @@ pyinstaller --noconfirm --clean \
 chmod 755 dist/PDFtoTXT 2>/dev/null || true
 
 echo ""
-echo "==> 自检 1/2：产物的最高 glibc 需求（必须 ≤ 2.28，UOS 20 才有 2.28）"
-HIGHEST=$(objdump -T dist/PDFtoTXT 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
-echo "  最高 GLIBC 需求 = ${HIGHEST:-（无动态 glibc 依赖）}"
-python3 - "$HIGHEST" <<'PY'
-import sys
-v = sys.argv[1] if len(sys.argv) > 1 else ""
-if not v:
-    print("  OK：无 glibc 版本符号")
-    sys.exit(0)
-t = tuple(int(x) for x in v.split("."))
-if t <= (2, 28):
-    print("  OK：glibc 需求 %s ≤ 2.28，UOS 20 可运行" % v)
-    sys.exit(0)
-print("  !! 失败：glibc 需求 %s > 2.28，UOS 20 跑不起来" % v)
-sys.exit(1)
+echo "==> 自检 1/2：解包产物，扫描所有内嵌 .so 的最高 glibc 需求（必须全部 ≤ 2.28）"
+rm -rf dist/PDFtoTXT_extracted
+python3 pyinstxtractor.py dist/PDFtoTXT > /tmp/pyinstxtractor.log 2>&1 || {
+  echo "  !! 解包失败（见 /tmp/pyinstxtractor.log）"; exit 1; }
+EXDIR="dist/PDFtoTXT_extracted"
+python3 - "$EXDIR" <<'PY'
+import sys, os, subprocess
+exdir = sys.argv[1]
+def glibc_max(path):
+    try:
+        out = subprocess.check_output(["objdump", "-T", path], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+    vers = set()
+    for line in out.splitlines():
+        for tok in line.split():
+            if tok.startswith("GLIBC_") and len(tok) > 6 and tok[6].isdigit():
+                vers.add(tok[6:])
+    return max(vers, key=lambda s: tuple(int(x) for x in s.split("."))) if vers else None
+def newer(a, b):
+    return tuple(int(x) for x in a.split(".")) > tuple(int(x) for x in b.split("."))
+bad, count, maxall = [], 0, "0.0"
+for root, dirs, files in os.walk(exdir):
+    for fn in files:
+        p = os.path.join(root, fn)
+        with open(p, "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                continue
+        g = glibc_max(p)
+        if g is None:
+            continue
+        count += 1
+        rel = os.path.relpath(p, exdir)
+        if newer(g, "2.28"):
+            bad.append((rel, g))
+            print("  !! glibc-%s > 2.28 : %s" % (g, rel))
+        if newer(g, maxall):
+            maxall = g
+print("  共扫描 %d 个 ELF，全局最高 GLIBC 需求 = %s" % (count, maxall))
+if bad:
+    print("  !! 失败：%d 个内嵌库 glibc 需求 > 2.28，UOS 20 跑不起来" % len(bad))
+    sys.exit(1)
+print("  OK：所有内嵌库 glibc ≤ 2.28，UOS 20 可运行")
 PY
 
 echo "==> 自检 2/2：直接跑一次产物，确认能进到 Python 层（报“未同意协议”= 成功，崩溃 = 失败）"
