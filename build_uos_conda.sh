@@ -94,10 +94,10 @@ chmod 755 dist/PDFtoTXT 2>/dev/null || true
 
 echo ""
 echo "==> 自检 1/2：解包产物，扫描所有内嵌 .so 的最高 glibc 需求（必须全部 ≤ 2.28）"
-rm -rf dist/PDFtoTXT_extracted
+rm -rf PDFtoTXT_extracted
 python3 pyinstxtractor.py dist/PDFtoTXT > /tmp/pyinstxtractor.log 2>&1 || {
   echo "  !! 解包失败（见 /tmp/pyinstxtractor.log）"; exit 1; }
-EXDIR="dist/PDFtoTXT_extracted"
+EXDIR="PDFtoTXT_extracted"
 python3 - "$EXDIR" <<'PY'
 import sys, os, subprocess
 exdir = sys.argv[1]

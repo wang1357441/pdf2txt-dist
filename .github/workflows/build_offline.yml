@@ -52,8 +52,9 @@ jobs:
         run: |
           sz=$(stat -c%s dist/PDFtoTXT_Secure)
           echo "size=$sz"
-          if [ "$sz" -lt 100000000 ]; then
-            echo "!! 产物 <100MB，疑似半成品，拒绝上传"; exit 1
+          # 离线安全版去掉含 Qt 的 opencv-python 后，完整产物约 88MB；<70MB 才判定为半成品。
+          if [ "$sz" -lt 70000000 ]; then
+            echo "!! 产物 <70MB，疑似半成品，拒绝上传"; exit 1
           fi
 
       - name: 上传为 artifact（不进公开 Release）
