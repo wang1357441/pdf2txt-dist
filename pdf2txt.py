@@ -36,11 +36,26 @@ import json
 import hashlib
 import tarfile
 import tempfile
-import urllib.request
-from urllib.parse import urlparse
 
-import feedback  # 反馈模块：点「反馈」发邮件给作者 + 出错自动记录并询问是否发送
-import signing    # 签名模块：清单/名单验章（防仓库/代理/中间人篡改）
+# ==========================================================================
+# 离线安全版开关（政府/单位内网用）
+# --------------------------------------------------------------------------
+# 构建时设环境变量 PDF2TXT_OFFLINE_SECURE=1 再打包，即为「离线安全版」：
+#   * 砍掉所有联网：检查更新、反馈发信、崩溃自动上报、激活联网校验、签名清单读取；
+#   * 界面隐藏「检查更新 / 反馈 / 激活」按钮；
+#   * 启动必须验本机授权文件（机器绑定），无授权 / 换机器一律拒绝运行。
+# 默认 False：普通联网版行为完全不变（Windows / 现有 UOS 版照旧）。
+# ==========================================================================
+OFFLINE_SECURE = os.environ.get("PDF2TXT_OFFLINE_SECURE", "").strip() == "1"
+
+# 联网模块只在普通版导入。离线版连这些模块都不加载，配合打包时 --exclude-module
+# 可做到二进制里物理没有 smtplib/urllib 的网络代码（真·断网，不是靠不调用）。
+if not OFFLINE_SECURE:
+    import urllib.request
+    from urllib.parse import urlparse
+    import feedback  # 反馈模块：点「反馈」发邮件给作者 + 出错自动记录并询问是否发送
+    import signing    # 签名模块：清单/名单验章（防仓库/代理/中间人篡改）
+import secure_auth  # 离线安全版：本机机器绑定授权（不联网）
 
 import pypdfium2 as pdfium
 from PIL import Image
@@ -1598,6 +1613,8 @@ def activation_required():
     """是否强制激活码：Windows 版要（商用授权）；UOS / Linux 版不要（作者约定免激活）。
 
     集中成一处开关，GUI 启动、点转换、无界面模式都看它，避免漏改某个口子。
+    例外：离线安全版（OFFLINE_SECURE）在 UOS 上也要「机器绑定授权」——这里返回 False
+    表示不用联网激活码，但离线授权由 secure_auth.check_authorization() 单独把关（见 main）。
     """
     return sys.platform.startswith("win")
 
@@ -2214,7 +2231,7 @@ class App(tk.Tk):
         self._build_ui()
         self._poll_queue()
         self.update_idletasks()
-        if AUTO_CHECK_ON_START:
+        if AUTO_CHECK_ON_START and not OFFLINE_SECURE:
             self.after(1500, self._autocheck)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = self.winfo_width(), self.winfo_height()
@@ -2299,15 +2316,19 @@ class App(tk.Tk):
                  bg=BG_APP, fg=FG_DIM, font=font(10)).pack(side="left", padx=(10, 0))
         self.btn_feedback = RoundButton(head, "反馈", command=self._on_feedback,
                                         kind="ghost", height=30, font_size=10)
-        self.btn_feedback.pack(side="right", padx=(0, 8))
         self.btn_check_update = RoundButton(head, "检查更新", command=self._on_check_update,
                                             kind="ghost", height=30, font_size=10)
-        self.btn_check_update.pack(side="right")
         self.btn_activate = RoundButton(head, "激活", command=self._require_activation,
                                        kind="ghost", height=30, font_size=10)
-        # UOS / Linux 免激活：不显示「激活」按钮，界面上不出现激活码这回事
-        if activation_required():
-            self.btn_activate.pack(side="right", padx=(0, 8))
+        if OFFLINE_SECURE:
+            # 离线安全版：三个联网按钮全不显示，界面上没有任何会联网的入口
+            pass
+        else:
+            self.btn_feedback.pack(side="right", padx=(0, 8))
+            self.btn_check_update.pack(side="right")
+            # UOS / Linux 免激活：不显示「激活」按钮，界面上不出现激活码这回事
+            if activation_required():
+                self.btn_activate.pack(side="right", padx=(0, 8))
 
         card = RoundedPanel(self, bg=BG_ELEV, radius=RADIUS_MD)
         card.pack(fill="x", padx=PAD, pady=6)
@@ -3251,7 +3272,34 @@ def _write_boot_marker(argv):
         pass
 
 
+def _offline_auth_gate():
+    """离线安全版：启动第一道闸——验本机机器绑定授权，不过就拒绝运行、不进主界面。"""
+    ok, code, msg = secure_auth.check_authorization()
+    if ok:
+        return
+    # 用最朴素的方式告诉用户：把机器码发给作者换授权文件
+    detail = ("本机机器码：%s\n\n"
+              "本软件是离线安全版，需要授权文件才能运行。\n"
+              "请把上面这串机器码发给作者，拿到 PDFtoTXT.lic 后，\n"
+              "把它放到本程序同一个文件夹里，再重新打开。\n\n"
+              "原因：%s" % (code or "（读不到）", msg))
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("未授权 · 无法运行", detail)
+        root.destroy()
+    except Exception:
+        sys.stderr.write("未授权 · 无法运行\n" + detail + "\n")
+    sys.exit(3)
+
+
 def main():
+    # ===== 离线安全版：第一道闸，验授权（在任何联网 / UI 之前）=====
+    if OFFLINE_SECURE:
+        _offline_auth_gate()
+
     if "--headless" in sys.argv:
         # 无界面模式同样需要先同意过协议（商用要求）
         if not _eula_is_accepted():
@@ -3260,19 +3308,26 @@ def main():
             sys.exit(2)
         sys.exit(_run_headless(sys.argv))
     if "--report-install-error" in sys.argv:
+        # 离线版根本没有更新助手，这条路径不生效；仍保留给普通版
+        if OFFLINE_SECURE:
+            sys.exit(0)
         sys.exit(_run_install_error_report(sys.argv))
     # 1.0.36：若是更新助手启动的新版本，先写“启动成功标记”（证明已越过 PyInstaller 解压、进了 Python）
     _write_boot_marker(sys.argv)
-    feedback.install_error_capture(APP_VERSION)   # 出错自动记录并询问是否发邮件
+    if OFFLINE_SECURE:
+        # 离线版：不装崩溃自动发邮件、不注册反馈弹窗——程序永远不会主动联网
+        pass
+    else:
+        feedback.install_error_capture(APP_VERSION)   # 出错自动记录并询问是否发邮件
 
-    # 出错且用户同意后，打开「反馈」弹窗并预填报错内容（可在弹窗里留邮箱让作者回复）
-    def _open_feedback_dialog(crash):
-        root = getattr(tk, "_default_root", None)
-        if root is None:
-            feedback.send_feedback_bg("", crash=crash)  # 程序还没起来，退而求其次后台发
-            return
-        FeedbackDialog(root, APP_VERSION, prefill=crash)
-    feedback.set_dialog_opener(_open_feedback_dialog)
+        # 出错且用户同意后，打开「反馈」弹窗并预填报错内容（可在弹窗里留邮箱让作者回复）
+        def _open_feedback_dialog(crash):
+            root = getattr(tk, "_default_root", None)
+            if root is None:
+                feedback.send_feedback_bg("", crash=crash)  # 程序还没起来，退而求其次后台发
+                return
+            FeedbackDialog(root, APP_VERSION, prefill=crash)
+        feedback.set_dialog_opener(_open_feedback_dialog)
     _warn_stale_copy()
 
     # ---- 首次使用协议（商用）：没同意过就弹，不同意直接退出 ----

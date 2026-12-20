@@ -1,0 +1,41 @@
+name: Build UOS Offline Secure (aarch64)
+
+# 涉密离线安全版的【独立构建通道】，与普通版完全隔离：
+#   * 只在 Actions 页面手动触发（workflow_dispatch），不随 release 自动跑；
+#   * 从 main 拉源码（含 OFFLINE_SECURE 开关 + secure_auth.py，均无私钥）；
+#   * 产物只作为 Actions artifact 上传（仅仓库主人可下载），
+#     绝不进公开 Release、绝不改 manifest.json；
+#   * 签名私钥从不入库，授权文件在作者本地签发。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-offline-secure:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - name: 拉代码
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: 构建离线安全版单文件
+        run: bash build_uos_offline.sh
+
+      - name: 体积守卫
+        run: |
+          sz=$(stat -c%s dist/PDFtoTXT_Secure)
+          echo "size=$sz"
+          if [ "$sz" -lt 100000000 ]; then
+            echo "!! 产物 <100MB，疑似半成品，拒绝上传"; exit 1
+          fi
+
+      - name: 上传为 artifact（不进公开 Release）
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDFtoTXT_Secure_linux_aarch64
+          path: dist/PDFtoTXT_Secure
+          retention-days: 30
+          if-no-files-found: error
