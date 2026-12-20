@@ -11,3 +11,4 @@ Pillow>=10.4.0
 numpy>=1.26.4                     # 不锁上限：让 aarch64 在 numpy 1.x / 2.x 里都能选到兼容轮子（已确认 numpy 2.x 在 ARM 上有轮子且本项目兼容）
 onnxruntime>=1.16                  # 不限上限：让 aarch64 自动选合适的轮子
 PyInstaller>=6.0                   # 6.x 起官方支持 aarch64（含鲲鹏）打包
+cryptography>=42.0                 # 签名模块 signing.py 用（Ed25519 验章/盖章，防篡改更新与伪造激活码）

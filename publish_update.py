@@ -38,6 +38,8 @@ import urllib.error
 import urllib.request
 import winreg
 
+import signing    # 清单验章/盖章（防仓库/代理/中间人篡改更新）
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "wang1357441/pdf2txt-dist"          # 跟 pdf2txt.py 里的 UPDATE_MANIFEST_URL 对应
 OWNER, NAME = REPO.split("/")
@@ -114,14 +116,14 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def build_manifest(version, sha, size, direct_url, mirror_url, mirror2_url, release_page, notes, linux=None):
+def build_manifest(version, sha, size, direct_url, mirror_url, mirror2_url, release_page, notes, linux=None, mirror3_url=""):
     m = {
         "version": version,
         "notes": notes,
         "size": size,                       # 整个安装包体积（字节）
         "url": release_page,                # 源码 / Linux / 统信 UOS 用户打开发布页
         "windows": {
-            "urls": [mirror_url, mirror2_url],  # 多个镜像站，程序自动挑最快的
+            "urls": [u for u in (mirror_url, mirror2_url, mirror3_url) if u],  # 多个镜像站，程序自动挑最快的
             "url": mirror_url,                  # 兼容老客户端（单地址）
             "fallback": direct_url,             # 官方源兜底
             "sha256": sha,                      # 下载后校验，防篡改
@@ -199,6 +201,7 @@ def main():
     direct_url = "https://github.com/%s/releases/download/%s/PDFtoTXT.exe" % (REPO, tag)
     mirror_url = MIRROR_HOST + direct_url    # ghproxy 格式：前缀 + 官方完整地址
     mirror2_url = "https://gh-proxy.com/" + direct_url  # 备用镜像站，程序会挑最快的
+    mirror3_url = "https://ghfast.top/" + direct_url    # 第三个镜像站（2026-10-03 实测可用）
     size = os.path.getsize(EXE)             # 安装包体积，写进清单便于探测与进度显示
 
     if not os.path.isfile(EXE):
@@ -256,8 +259,10 @@ def main():
     if not notes:
         notes = "PDF 转 TXT（含图片 OCR）。支持检查更新，下载优先走镜像站、官方源兜底。"
 
-    manifest = build_manifest(version, sha, size, direct_url, mirror_url, mirror2_url, release_page, notes, linux=linux)
-    text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    manifest = build_manifest(version, sha, size, direct_url, mirror_url, mirror2_url, release_page, notes, linux=linux, mirror3_url=mirror3_url)
+    # 盖个章再写：客户端 1.0.35+ 只认带有效签名的清单，没章的一律丢弃（挡掉恶意更新）
+    signed = signing.sign_payload(manifest)
+    text = json.dumps(signed, ensure_ascii=False, indent=2) + "\n"
     out_path = os.path.join(HERE, "manifest.json")
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(text)

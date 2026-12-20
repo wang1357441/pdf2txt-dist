@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import sys
+import struct
 import math
 import time
 import threading
@@ -38,6 +40,7 @@ import urllib.request
 from urllib.parse import urlparse
 
 import feedback  # 反馈模块：点「反馈」发邮件给作者 + 出错自动记录并询问是否发送
+import signing    # 签名模块：清单/名单验章（防仓库/代理/中间人篡改）
 
 import pypdfium2 as pdfium
 from PIL import Image
@@ -53,7 +56,7 @@ _OCR_FAILED = False
 # 版本 & 更新（获取更新能力的核心配置，全在这里）
 # ==========================================================================
 # 当前版本号（以后发新版，只改这一行就行）。程序拿它和线上清单比对。
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.37"
 
 # 更新清单（manifest）地址：一个公开、不需要密码就能访问的 JSON 文件。
 # 推荐放在 GitHub 仓库里（见 UPDATE.md 说明）。下面这行是示例占位，
@@ -69,12 +72,57 @@ AUTO_CHECK_ON_START = False
 # ==========================================================================
 # 商用激活（联网校验：每个激活码仅限激活一次；吊销可经服务端作废）
 # ==========================================================================
-# 激活服务器（Cloudflare Worker，负责校验激活码；密钥在服务端，程序里只有这个网址）。
+# 设计（2026-10-07）：
+#   云端名单 licenses.json 给每个码记三个状态 —— valid（能用）/ used（已用过）/ revoked（拉黑）。
+#   激活时由“云端小后台”把码从 valid 挪到 used，保证“同码不能二次激活”；
+#   自己这台电脑再启动时云端返回 used，软件视为已授权（不锁自己）；
+#   以后想重发同码，用 gen_keys 工具把它塞回 valid 即可。
+#   客户端只读 GitHub 上的公开名单；真正“写 used”的动作由 ACTIVATION_ENDPOINT 指向的小后台完成
+#   （密钥只在服务端，软件里只有这个网址）。留空则退化为“只读校验”（激活照常成功，但不强制跨机只能用一次）。
 # 激活后端已迁到 GitHub 上的 licenses.json（见下方 LICENSE_REPO / LICENSE_SOURCES），
 # 不再依赖国内连不上的 workers.dev。文件里只存激活码的 SHA-256 哈希，不泄露真码。
 # 激活码字符表（去掉易混的 0/O/1/I/L 等）。
 LICENSE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 LICENSE_CODE_LEN = 16   # 4 组 x 4 位
+
+
+# ==========================================================================
+# 首次使用许可协议（商用：第一次打开必须同意，之后不再弹）
+# ==========================================================================
+EULA_VERSION = 1   # 协议文字改了就 +1，会重新要求用户再看一次并同意
+EULA_TITLE = "PDF 转 TXT 软件许可协议（最终用户许可协议 EULA）"
+# 下面是示例协议正文，想换成你自己的话，直接改这个字符串即可（保持三引号包裹）。
+EULA_TEXT = """PDF 转 TXT 软件许可协议（最终用户许可协议 EULA）
+
+重要提示：在您使用本软件之前，请仔细阅读本协议的每一条款。一旦您点击「同意并继续使用」，即表示您已阅读、理解并同意受本协议全部条款约束。如果您不同意本协议的任何条款，请勿使用本软件，并关闭本程序。
+
+1. 许可授予
+本软件著作权归作者所有。在您同意本协议的前提下，作者授予您一项个人的、非独占的、不可转让的、有限的使用许可，允许您在您自有的设备上安装和使用本软件。
+
+2. 使用限制
+未经作者书面许可，您不得：
+（1）对本软件进行反向工程、反编译或反汇编；
+（2）出租、出借、出售、转售或再分发本软件；
+（3）移除或篡改本软件中的任何著作权、商标或许可声明；
+（4）将本软件用于任何违法用途。
+
+3. 商业使用
+本软件为商用软件。如需进行大规模、企业或商业部署，请与作者联系获取相应授权。
+
+4. 激活与验证
+本软件采用激活码机制进行授权验证。您理解并同意：激活码依设备进行核验，作者可依法依规对违规或已泄露的激活码进行吊销。
+
+5. 免责声明
+本软件按「现状」提供，不提供任何明示或暗示的担保。在适用法律允许的最大范围内，作者对因使用或无法使用本软件而导致的任何损失不承担责任。
+
+6. 协议更新
+作者可能不时更新本协议。若协议发生重要变更，新版本软件会在首次启动时再次请您确认。
+
+7. 终止
+若您违反本协议任何条款，本许可自动终止，您应停止使用并删除本软件的所有副本。
+
+如果您尚未达到法定年龄，请在监护人的陪同下阅读并确认本协议。
+"""
 
 
 # ==========================================================================
@@ -164,6 +212,36 @@ def fetch_manifest(url, timeout=10):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
     return json.loads(raw)
+
+
+def _update_dir():
+    """更新下载的落地目录（关键修复，2026-10-04）。
+
+    以前 ``dest`` 取 ``os.path.dirname(sys.executable)``；当 exe 在桌面上时，
+    那等于桌面 —— 于是 ``.part`` 分片、合并临时文件全甩到桌面上（用户一查更新，
+    桌面就多一堆碎片，正是这次要修的毛病）。
+
+    现在统一下到「本地应用数据目录」里的专门文件夹，桌面保持干净。
+    安装那段用的是 ``dest`` 的**绝对路径**，所以换到这儿照样能把新 exe 装回桌面。
+    """
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME")
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    d = os.path.join(base, "PDFtoTXT", "updates")
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except Exception:
+        # 兜底：本地数据目录建不了，就用系统临时目录
+        d = os.path.join(tempfile.gettempdir(), "PDFtoTXT_updates")
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        return d
 
 
 def _download_file(url, dest, timeout=60, progress=None, expect_size=0):
@@ -477,15 +555,18 @@ def _download_parallel(url, dest, timeout=60, progress=None, expect_size=0):
 
 def _manifest_candidates():
     """更新清单候选地址（竞速用，参考哈夫克图片程序）：
-    ① 加速站包 raw（实测最快、不吃 GitHub 限流）
-    ② 直连 raw（权威、无版本滞后）
-    ③ jsDelivr（带缓存，可能滞后一两版，放最后兜底）
-    谁先返回合法清单就用谁。"""
+    ① ghproxy.net 加速站包 raw（实测最快、不吃 GitHub 限流）
+    ② gh-proxy.com 加速站包 raw
+    ③ ghfast.top 加速站包 raw
+    ④ 直连 raw（权威、无版本滞后，放最后兜底）
+    多上几个"直连代理 raw"的活镜像，坏一个不影响；jsDelivr 那种带缓存的
+    已移除——2026-10-03 实测它会缓存滞后旧版本，容易让人误判"已是最新"。"""
     base = "https://raw.githubusercontent.com/wang1357441/pdf2txt-dist/main/manifest.json"
     out = [
         "https://ghproxy.net/" + base,                       # ① 加速站包 raw（最快）
-        base,                                               # ② 直连 raw（权威）
-        "https://cdn.jsdelivr.net/gh/wang1357441/pdf2txt-dist@main/manifest.json",  # ③ 缓存兜底
+        "https://gh-proxy.com/" + base,                      # ② 第二个加速站
+        "https://ghfast.top/" + base,                        # ③ 第三个加速站
+        base,                                                # ④ 直连 raw（权威兜底）
     ]
     seen = set(); uniq = []
     for u in out:
@@ -504,11 +585,13 @@ def _human_bytes(n):
     return "%d 字节" % n
 
 
-def _race_fetch_json(urls, timeout=6.0):
-    """并发去拿几个清单地址，谁先返回**合法 JSON** 就用谁（参考哈夫克图片程序）。
-    全部失败才抛异常，绝不把垃圾当清单。"""
-    result = {}
-    done = threading.Event()
+def _race_fetch_json(urls, timeout=8.0):
+    """并发去拿几个清单地址，收齐（或超时）后**取版本号最高的那份**合法清单。
+
+    不再"谁先返回用谁"——2026-10-03 实测有的镜像（jsDelivr）缓存滞后，会先
+    抢答一个旧版本，让用户误判"已是最新"。现在就算某个镜像滞后，它的旧版本
+    也会在版本号比拼中落选，绝不上当。全部失败才抛异常，绝不把垃圾当清单。"""
+    results = {}
     failures = {}
 
     def _worker(u):
@@ -517,20 +600,31 @@ def _race_fetch_json(urls, timeout=6.0):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read().decode("utf-8")
             data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise ValueError("清单不是对象")
-            result["data"] = data
-            done.set()
+            if not isinstance(data, dict) or not str(data.get("version", "")).strip():
+                raise ValueError("清单不是合法对象（缺 version）")
+            # 验章：没有有效签名的一律丢弃（防仓库被改 / 代理作恶 / 中间人篡改）
+            ok, payload = signing.verify_signed(data)
+            if not ok:
+                raise ValueError("清单签名无效（可能被篡改）")
+            results[u] = payload
         except Exception as e:                       # noqa: BLE001 - 记下所有失败
             failures[u] = e
 
-    for u in urls:
-        threading.Thread(target=_worker, args=(u,), daemon=True).start()
-    if not done.wait(timeout):
+    threads = [threading.Thread(target=_worker, args=(u,), daemon=True) for u in urls]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout + 2.0)
+    if not results:
         if failures:
             raise next(iter(failures.values()))
         raise TimeoutError("更新清单竞速超时（已试 %d 条）" % len(urls))
-    return result["data"]
+    best = None
+    for data in results.values():
+        if best is None or _version_newer(str(data.get("version", "")).strip(),
+                                          str(best.get("version", "")).strip()):
+            best = data
+    return best
 
 
 def _fetch_manifest_race(retries=2):
@@ -760,11 +854,16 @@ class RoundButton(tk.Canvas):
         self._mode = "press"
         self._redraw()
 
-    def _on_release(self, _e=None):
+    def _on_release(self, event=None):
         if self._state == "disabled":
             return
-        inside = (0 <= self.winfo_pointerx() - self.winfo_rootx() <= self.winfo_width()
-                  and 0 <= self.winfo_pointery() - self.winfo_rooty() <= self.winfo_height())
+        # 用事件自带的「相对本控件」坐标判断，避免不同 DPI/缩放下
+        # 全局指针坐标与控件坐标空间不一致，导致「永远在按钮外」、点了没反应。
+        if event is not None:
+            w, h = self.winfo_width(), self.winfo_height()
+            inside = (0 <= event.x <= w and 0 <= event.y <= h)
+        else:
+            inside = True
         self._mode = "hover" if inside else "idle"
         self._redraw()
         if inside:
@@ -966,6 +1065,39 @@ class RoundedProgress(tk.Canvas):
             round_rect(self, 1, 1, 1 + fw, h - 1, self._radius, fill=self._fill, outline="")
 
 
+def _update_spawn_env():
+    """给「更新助手」（cmd/bash）准备一份干净环境：删掉 PyInstaller 运行期专用的
+    _PYI* / _MEIPASS* 变量再启动助手。
+
+    这些变量是打包器给「自己人」内部传话用的。若原样传给助手，助手重启的新程序
+    会误以为自己是别的程序带起来的子进程，触发打包器 6.22+ 的父进程安全校验，
+    弹「Security validation failure: parent process has different executable!」
+    导致更新替换成功、重启却被拦。哈夫克图片项目的 spawn_detached 同款教训。"""
+    env = dict(os.environ)
+    for k in [k for k in env if k.startswith("_PYI") or k.startswith("_MEI")]:
+        del env[k]
+    return env
+
+
+def _current_exe_is_32bit():
+    """当前运行的 exe 是不是 32 位（x86）。
+    读 PE 头的 Machine 字段判断（冻结 onefile 下 sys.executable 就是 bootloader，
+    读它即可）。0x14C = i386（32 位），0x8664 = AMD64（64 位）。
+    更新逻辑据此决定下载 32 位还是 64 位包，避免“32 位程序更新后变 64 位”。"""
+    try:
+        with open(sys.executable, "rb") as f:
+            head = f.read(4096)
+        if len(head) < 0x40:
+            return False
+        e_lfanew = struct.unpack_from("<I", head, 0x3C)[0]
+        if e_lfanew + 6 > len(head):
+            return False
+        machine = struct.unpack_from("<H", head, e_lfanew + 4)[0]
+        return machine == 0x14C
+    except Exception:
+        return False
+
+
 class UpdateDialog(tk.Toplevel):
     """深色风格的检查更新弹窗（模态）。网络操作在外部线程跑，这里只负责显示。"""
 
@@ -1133,7 +1265,8 @@ class UpdateDialog(tk.Toplevel):
     def _on_install(self):
         owner = self.master
         if callable(getattr(owner, "_install_update", None)):
-            owner._install_update(self._dest, self._update_mode)
+            owner._install_update(self._dest, self._update_mode,
+                                  getattr(self, "_expected_sha", ""))
 
     def show_extracting(self):
         """源码更新：下载完在解压替换阶段，先提示一下，避免以为卡住了。"""
@@ -1203,14 +1336,15 @@ class UpdateDialog(tk.Toplevel):
 
 
 class FeedbackDialog(tk.Toplevel):
-    """深色风格的反馈弹窗：用户写一句话，点发送就打开邮件软件（已写好邮件）。"""
+    """深色风格的反馈弹窗：用户写一句话，点发送就后台直发到作者邮箱（不弹任何软件）。"""
 
-    def __init__(self, parent, version):
+    def __init__(self, parent, version, prefill=None):
         super().__init__(parent)
         self.title("反馈 / 联系作者")
         self.configure(bg=BG_APP)
         self.resizable(False, False)
         self._version = version
+        self._prefill = (prefill or "").strip()
         self._build()
         self.grab_set()
         self.update_idletasks()
@@ -1224,8 +1358,8 @@ class FeedbackDialog(tk.Toplevel):
         pad = PAD
         tk.Label(self, text="反馈 / 联系作者", bg=BG_APP, fg=FG_TEXT,
                  font=font(15, "bold")).pack(anchor="w", padx=pad, pady=(pad, 4))
-        tk.Label(self, text="把你遇到的问题、建议写下来，点「发送」会打开你的邮件软件，"
-                            "邮件已经帮你写好，你点一下发送就行。",
+        tk.Label(self, text="把你遇到的问题、建议写下来，点「发送」会直接发到作者邮箱——"
+                            "不用打开任何软件。想收到作者回复，就填上你的邮箱。",
                  bg=BG_APP, fg=FG_DIM, font=font(10), anchor="w",
                  wraplength=420, justify="left").pack(anchor="w", padx=pad, pady=(0, 8))
 
@@ -1237,7 +1371,19 @@ class FeedbackDialog(tk.Toplevel):
                            relief="flat", highlightthickness=0, padx=10, pady=8,
                            height=8, width=52, wrap="word", insertbackground=FG_TEXT)
         self.txt.pack(fill="x", padx=12, pady=12)
+        if self._prefill:
+            self.txt.insert("1.0", self._prefill)
         self.txt.focus_set()
+
+        # 回复邮箱（选填）：填了作者才能回信给你
+        mail_row = tk.Frame(pf, bg=BG_ELEV)
+        mail_row.pack(fill="x", padx=12, pady=(0, 10))
+        tk.Label(mail_row, text="你的邮箱（选填，填了作者才能回复你）：",
+                 bg=BG_ELEV, fg=FG_DIM, font=font(9), anchor="w").pack(anchor="w")
+        self.email_var = tk.StringVar()
+        tk.Entry(mail_row, textvariable=self.email_var, bg=BG_SUNKEN, fg=FG_TEXT,
+                 font=font(11), relief="flat", highlightthickness=0,
+                 insertbackground=FG_TEXT).pack(fill="x", pady=(3, 0))
 
         self.var_err = tk.BooleanVar(value=True)
         tk.Checkbutton(pf, text="附上近期错误记录（有助于排查，不含 PDF 内容）",
@@ -1250,22 +1396,41 @@ class FeedbackDialog(tk.Toplevel):
         btn_row.pack(fill="x", padx=pad, pady=(0, pad))
         RoundButton(btn_row, "取消", command=self.destroy,
                     kind="ghost", height=32).pack(side="right")
-        RoundButton(btn_row, "发送", command=self._on_send,
-                    kind="accent", height=32).pack(side="right", padx=(8, 0))
+        self._send_btn = RoundButton(btn_row, "发送", command=self._on_send,
+                                     kind="accent", height=32)
+        self._send_btn.pack(side="right", padx=(8, 0))
+
+        self._status = tk.Label(self, text="", bg=BG_APP, fg=FG_DIM, font=font(9))
+        self._status.pack(anchor="w", padx=pad, pady=(0, pad))
 
     def _on_send(self):
         text = self.txt.get("1.0", "end").strip()
-        ok = feedback.send_via_mailto(text, version=self._version,
-                                      include_errors=self.var_err.get())
+        email = self.email_var.get().strip()
+        if email:
+            ok_valid, why = feedback.is_valid_reply_email(email)
+            if not ok_valid:
+                messagebox.showwarning("邮箱填写有误",
+                                       "你填的邮箱：%s\n请检查后重试。" % why)
+                return
+        self._send_btn.set_state("disabled")
+        self._status.configure(text="发送中…")
+        def worker():
+            ok, msg = feedback.send_feedback(text, version=self._version,
+                                            include_errors=self.var_err.get(),
+                                            reply_to=(email or None))
+            self.after(0, self._finish_send, ok, msg)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_send(self, ok, msg):
+        self._send_btn.set_state("normal")
         if ok:
-            messagebox.showinfo("已打开邮件软件",
-                                "邮件已经帮你写好了，在你的邮件软件里点「发送」即可。\n"
-                                "如果没弹出邮件软件，请检查一下系统默认的邮件程序。")
+            self._status.configure(text="")
+            messagebox.showinfo("已发送", "反馈已经发到作者邮箱，谢谢！")
             self.destroy()
         else:
-            messagebox.showwarning("没能自动打开",
-                                   "没能自动打开邮件软件。请手动发邮件到：\n%s\n"
-                                   "主题随便写，把你想说的话发来就行。" % feedback.FEEDBACK_RECIPIENT)
+            self._status.configure(text="发送失败，可重试")
+            messagebox.showwarning("发送失败",
+                                   "发送失败了：%s\n请检查网络后重试。" % msg)
 
 
 # ==========================================================================
@@ -1426,20 +1591,35 @@ def convert_file(pdf: str, out: str, mode: str, log) -> int:
 # 主程序（GUI）
 # ==========================================================================
 # ==========================================================================
-# 商用激活逻辑（联网校验：每个激活码仅限激活一台设备，用过即作废；可服务端吊销）
+# 商用激活逻辑：联网校验码是否有效 + 本机记录「已用码」保证「只能激活一次」
+# （解除激活也不清，故不能重复激活）；服务端还可吊销。
 # ==========================================================================
+def activation_required():
+    """是否强制激活码：Windows 版要（商用授权）；UOS / Linux 版不要（作者约定免激活）。
+
+    集中成一处开关，GUI 启动、点转换、无界面模式都看它，避免漏改某个口子。
+    """
+    return sys.platform.startswith("win")
+
+
 def normalize_license_code(c):
     """只保留字母数字并转大写，去掉空格 / 连字符等。"""
     return re.sub(r"[^A-Za-z0-9]", "", (c or "").upper())
 
 
 def validate_license_format(c):
-    """校验格式：全是 LICENSE_ALPHABET 里的字符，且长度对。"""
+    """校验格式：16 位、且全是字母数字。
+
+    ⚠ 只检查“长度 + 是否字母数字”，【不再】限制必须属于 LICENSE_ALPHABET。
+    原因：老版本生成器可能发出过含 L/0/1/I 这类“易混字符”的码（例如 CH3L-…），
+    顾客拿到的是这种码。若在这里卡字母表，已发售的码会永远被判定“格式不对”而激活失败。
+    字母表限制只应留在“生成端”避免新码歧义，激活端必须对顾客输入的任意已发售码宽容。
+    """
     c = normalize_license_code(c)
     if len(c) != LICENSE_CODE_LEN:
         return False
     for ch in c:
-        if ch not in LICENSE_ALPHABET:
+        if not ch.isalnum():
             return False
     return True
 
@@ -1480,10 +1660,19 @@ def _friendly_net_error(e):
 # --------------------------------------------------------------------------
 LICENSE_REPO = "wang1357441/pdf2txt-dist"
 LICENSE_PATH = "licenses.json"
+# 第一优先：GitHub 官方 API（与生成器发布同源、秒级一致，几乎无传播延迟）。
+# 兜底：raw（GitHub 自家 CDN，通常 1 分钟内）与 jsDelivr（可能滞后更久）。
+# 每一项为 (来源类型, 网址)；api 类型返回 base64 包裹的内容，需解码后解析。
 LICENSE_SOURCES = [
-    "https://raw.githubusercontent.com/%s/main/%s" % (LICENSE_REPO, LICENSE_PATH),
-    "https://cdn.jsdelivr.net/gh/%s@main/%s" % (LICENSE_REPO, LICENSE_PATH),
+    ("api", "https://api.github.com/repos/%s/contents/%s" % (LICENSE_REPO, LICENSE_PATH)),
+    ("raw", "https://raw.githubusercontent.com/%s/main/%s" % (LICENSE_REPO, LICENSE_PATH)),
+    ("raw", "https://cdn.jsdelivr.net/gh/%s@main/%s" % (LICENSE_REPO, LICENSE_PATH)),
 ]
+
+# 云端“小后台”网址：激活时由它把码从 valid 挪到 used（持有 GitHub 令牌，密钥只在服务端）。
+# 留空 "" → 退化为只读校验（激活仍成功，但不强制“同码不能二次激活”）。
+# 部署好后台后把这行改成它的真实网址（例如 https://你的空间.hf.space/activate ）即可生效。
+ACTIVATION_ENDPOINT = "https://pdf-to-text-ozqumtemqo.cn-hangzhou.fcapp.run/activate"
 
 
 def _license_hash(code):
@@ -1491,35 +1680,135 @@ def _license_hash(code):
     return hashlib.sha256(normalize_license_code(code).encode("utf-8")).hexdigest()
 
 
-def _license_fetch(retries=2):
-    """竞速拉 licenses.json（多源 + 失败重试），最终抛带人话的异常。"""
+def _license_fetch(retries=0, timeout=10.0):
+    """拉 licenses.json：多个源【并行】尝试，把成功源的【有效/吊销哈希取并集】返回。
+
+    速度优化（2026-10-04）：主源改读 GitHub 官方 API。生成器也是走 API 把码推上去的，
+    所以 API 里的数据和“刚发布”是秒级一致的——之前读 raw/jsDelivr 这类 CDN，
+    新码要等几十秒甚至更久才传播到，就会出现“刚发布立即查显示无效 / 像码变了”。
+    现在主源用 API，正常 1~3 秒就能查到刚发的码，整体控制在 5 秒上下。
+
+    兜底逻辑不变：
+    1) 并行：三个源同时拉，避免单个源慢/被墙把整次校验拖死。
+    2) 并集：只要任一源里有这串码的哈希就算有效，杜绝“某个镜像缓存滞后导致刚买的码
+       被误判无效”。主源（API）成功就直接采用，不等慢源；主源失败时再并集兜底。
+    全源失败才抛异常（交由上层显示“联网失败”，绝不误判成“无效”）。"""
+    import base64
     last = None
     for attempt in range(retries + 1):
-        try:
-            return _race_fetch_json(LICENSE_SOURCES)
-        except Exception as e:
-            last = e
-            if attempt < retries:
-                time.sleep(1.0)
+        merged_valid, merged_revoked, merged_used = set(), set(), set()
+        results, errs = {}, {}
+        ok_any = False
+
+        def _worker(kind, u):
+            try:
+                req = urllib.request.Request(
+                    u, headers={"User-Agent": "PDFtoTXT/1.0",
+                                "Accept": "application/vnd.github+json"})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    text = r.read().decode("utf-8")
+                if kind == "api":
+                    obj = json.loads(text)
+                    content = obj.get("content", "")
+                    data = json.loads(base64.b64decode(content).decode("utf-8"))
+                else:
+                    data = json.loads(text)
+                # 验章：名单没有有效签名一律丢弃（防仓库/代理/中间人篡改、防伪造激活码）
+                ok, payload = signing.verify_signed(data)
+                if not ok:
+                    raise ValueError("名单签名无效（可能被篡改）")
+                if isinstance(payload, dict):
+                    results[u] = (set(payload.get("valid", [])),
+                                  set(payload.get("revoked", [])),
+                                  set(payload.get("used", [])))
+            except Exception as e:                # noqa: BLE001 - 记下失败继续
+                errs[u] = e
+
+        threads = [threading.Thread(target=_worker, args=(k, u), daemon=True)
+                   for k, u in LICENSE_SOURCES]
+        for t in threads:
+            t.start()
+        # 主源（API，索引 0）成功就直接采用，不必等慢源 → 校验通常 1~3 秒完成
+        primary_url = LICENSE_SOURCES[0][1]
+        threads[0].join(timeout + 1.0)
+        if primary_url in results:
+            v, rv, u = results[primary_url]
+            return {"version": 1, "valid": sorted(v),
+                    "revoked": sorted(rv), "used": sorted(u)}
+        # 主源没成，等其余源并集兜底
+        for t in threads[1:]:
+            t.join(timeout + 1.0)
+        for v, rv, u in results.values():
+            merged_valid |= v
+            merged_revoked |= rv
+            merged_used |= u
+            ok_any = True
+        last = next(iter(errs.values()), last) if errs else last
+        if ok_any:
+            return {"version": 1, "valid": sorted(merged_valid),
+                    "revoked": sorted(merged_revoked), "used": sorted(merged_used)}
+        if attempt < retries:
+            time.sleep(1.0)
     raise RuntimeError(_friendly_net_error(last))
 
 
 def _check_code_status(code):
-    """返回 'ok' / 'revoked' / 'invalid'。联网失败会抛异常，交给上层决定离线信任。"""
+    """返回 'ok' / 'used' / 'revoked' / 'invalid'。联网失败会抛异常，交给上层决定离线信任。"""
     data = _license_fetch()
     hh = _license_hash(code)
     revoked = set(data.get("revoked", []))
     valid = set(data.get("valid", []))
+    used = set(data.get("used", []))
     if hh in revoked:
         return "revoked"
     if hh in valid:
         return "ok"
+    if hh in used:
+        return "used"
     return "invalid"
 
 
+def _activate_via_backend(code):
+    """调云端小后台：由它把码从 valid 挪到 used，并返回最终状态。
+    后端不可达 / 出错 / 返回非预期状态时抛异常，由调用方退化为只读校验。"""
+    import json as _json
+    req = urllib.request.Request(
+        ACTIVATION_ENDPOINT,
+        data=_json.dumps({"code": code}).encode("utf-8"),
+        headers={"User-Agent": "PDFtoTXT/1.0",
+                 "Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        if r.status != 200:
+            raise RuntimeError("activation backend HTTP %s" % r.status)
+        obj = _json.loads(r.read().decode("utf-8"))
+    st = obj.get("status")
+    if st not in ("ok", "used", "revoked", "invalid"):
+        raise RuntimeError("activation backend bad status: %r" % st)
+    return {"status": st}
+
+
 def activate_license_online(code):
-    # 公开只读后端没有“服务端写入”，激活 = 校验合法 + 本地存档（调用方负责存档）
-    return {"status": _check_code_status(code)}
+    """激活（联网消费，强制「同码只能激活一次」）。
+
+    只有配置并成功调用云端小后台、由它把码从 valid 挪到 used，才算激活成功。
+    小后台连不上 / 出错 / 返回异常 → 一律抛异常，交由上层明确报错并【拒绝激活】，
+    绝不像旧版那样「连不上就偷偷降级成只读校验、永远返回能用」——
+    那样会让「用过即作废」完全失效（用户报的「解除后再激活还能用」就是它引起的）。
+
+    只有 ACTIVATION_ENDPOINT 完全为空时，才退化为只读校验
+    （此时明确放弃跨机强制，仅校验码本身在名单里）。
+    """
+    if not ACTIVATION_ENDPOINT:
+        return {"status": _check_code_status(code)}
+    # 已配置后端：必须把「消费」动作交给云端；失败即失败，不降级放行。
+    try:
+        return _activate_via_backend(code)
+    except Exception as e:
+        # 把底层异常翻成一句人话，避免把 urlopen 内部错误直接甩给用户
+        raise RuntimeError(
+            "激活服务器暂时连不上或返回异常（%s）。\n"
+            "请检查网络后重试；若持续失败，可能是激活服务不可用。" % e)
 
 
 def verify_license_online(code):
@@ -1563,6 +1852,39 @@ def _license_paths():
     return [os.path.join(d, "license.json") for d in _license_dirs()]
 
 
+# ---- 首次使用协议（EULA）的本地标记：和激活码缓存同目录，更新/重装都不丢 ----
+def _eula_flag_paths():
+    return [os.path.join(d, "eula_accepted.json") for d in _license_dirs()]
+
+
+def _eula_is_accepted():
+    """用户是否已经同意过当前版本的协议。任一备份位置有记录即算同意。"""
+    try:
+        for p in _eula_flag_paths():
+            if os.path.exists(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if bool(data.get("accepted")) and data.get("version") == EULA_VERSION:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _eula_save_accepted():
+    """把「已同意」写进所有备份位置；只要有一份写成功就算成功。"""
+    saved = False
+    for p in _eula_flag_paths():
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"accepted": True, "version": EULA_VERSION,
+                           "accepted_at": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+            saved = True
+        except Exception:
+            pass
+    return saved
+
+
 def load_cached_license():
     """从所有备份位置读取激活码，任一有效即返回（更新/重装后依然能认出来）。"""
     for p in _license_paths():
@@ -1590,6 +1912,45 @@ def save_cached_license(code):
     return ok
 
 
+# ---- 本机「已用激活码」永久记录（解除激活也不会清掉，保证「只能激活一次」） ----
+def _consumed_paths():
+    """已用激活码哈希的存档位置：和激活缓存同目录、多份互备。"""
+    return [os.path.join(d, "used_codes.json") for d in _license_dirs()]
+
+
+def load_consumed_codes():
+    """返回本机曾经成功激活过的所有激活码哈希集合（解除激活也不清除）。"""
+    s = set()
+    for p in _consumed_paths():
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                s |= set(json.load(f).get("hashes", []))
+        except Exception:
+            pass
+    return s
+
+
+def mark_code_consumed(code):
+    """把一个激活码标记为「本机已使用」（写入所有备份位置）。"""
+    h = _license_hash(code)
+    for p in _consumed_paths():
+        cur = set()
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                cur = set(json.load(f).get("hashes", []))
+        except Exception:
+            pass
+        if h in cur:
+            continue
+        cur.add(h)
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"hashes": sorted(cur)}, f)
+        except Exception:
+            pass
+
+
 def ensure_licensed(app):
     """检查 / 要求激活。返回 True 表示已授权，False 表示用户拒绝激活（应退出）。"""
     cached = load_cached_license()
@@ -1597,7 +1958,9 @@ def ensure_licensed(app):
         try:
             res = verify_license_online(cached["code"])
             st = res.get("status")
-            if st == "ok":
+            # 'ok'（在 valid）或 'used'（已在本机激活过，云端已挪到 used）都视为已授权，
+            # 这样“自己这台电脑再启动”不会被锁死。
+            if st in ("ok", "used"):
                 return True
             if st == "revoked":
                 messagebox.showwarning(
@@ -1619,6 +1982,7 @@ def ensure_licensed(app):
             return False
         if dlg.result == "ok":
             save_cached_license(dlg.code)
+            mark_code_consumed(dlg.code)
             return True
 
 
@@ -1647,8 +2011,8 @@ class ActivationDialog(tk.Toplevel):
         tk.Label(self, text="激活 PDF 转 TXT", bg=BG_APP, fg=FG_TEXT,
                  font=font(15, "bold")).pack(anchor="w", padx=pad, pady=(pad, 4))
         tk.Label(self, text="请输入激活码以解锁转换功能。\n"
-                            "每个激活码仅限一台设备使用（用过即作废，不可转移）。\n"
-                            "（没激活也能先打开程序、检查更新；点「稍后再说」即可。）",
+                            "每个激活码仅限激活一次（用过即作废，不可转移、不可重复激活）。\n"
+                            "未激活也可以使用程序、检查更新与反馈，但转换 PDF 必须先激活。",
                  bg=BG_APP, fg=FG_DIM, font=font(10), anchor="w",
                  wraplength=400, justify="left").pack(anchor="w", padx=pad, pady=(0, 10))
 
@@ -1670,7 +2034,7 @@ class ActivationDialog(tk.Toplevel):
 
         btn_row = tk.Frame(self, bg=BG_APP)
         btn_row.pack(fill="x", padx=pad, pady=(0, pad))
-        RoundButton(btn_row, "稍后再说", command=self._on_later,
+        RoundButton(btn_row, "取消", command=self._on_later,
                     kind="ghost", height=34).pack(side="right")
         RoundButton(btn_row, "激活", command=self._on_activate,
                     kind="accent", height=34).pack(side="right", padx=(8, 0))
@@ -1685,6 +2049,11 @@ class ActivationDialog(tk.Toplevel):
         code = normalize_license_code(raw)
         if not validate_license_format(code):
             self._set_status("激活码格式不对（形如 ABCD-1234-EFGH-5678，共 16 位）。", "bad")
+            return
+        # 「只能激活一次」：本机曾经成功激活过的码，解除后再输也拒绝
+        if _license_hash(code) in load_consumed_codes():
+            self._set_status(
+                "该激活码已在本机使用过（每个激活码仅限激活一次，用过即作废）。", "bad")
             return
         self._set_status("正在联网校验…", "info")
         self.update_idletasks()
@@ -1723,6 +2092,91 @@ class ActivationDialog(tk.Toplevel):
 
     def _on_close(self):
         self.result = "later"
+        self.destroy()
+
+
+class EulaDialog(tk.Tk):
+    """首次使用协议弹窗（独立根窗口，单独跑 mainloop）。
+
+    规则：必须勾选「我已阅读并同意」才能点亮「同意并继续使用」按钮；
+    点「不同意并退出」或点右上角 X（关闭窗口）= 不同意，程序直接退出。
+    同意过一次后把标记写进本地数据目录，以后不再弹。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.title(EULA_TITLE)
+        self.configure(bg=BG_APP)
+        self.result = "cancel"          # "ok" / "cancel"
+        self._build()
+        # 窗口尺寸适配屏幕：绝不超过屏幕可用高度（留 100px 给任务栏），
+        # 也绝不超过可用宽度，避免在小屏 / 高缩放下底部按钮被挤出屏幕看不到。
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(680, max(480, sw - 40))
+        h = min(560, max(380, sh - 100))
+        self.minsize(min(460, max(360, int(sw * 0.5))),
+                     min(360, max(300, int(sh * 0.55))))
+        self.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2), max(0, (sh - h) // 2)))
+        self.protocol("WM_DELETE_WINDOW", self._on_decline)   # 点 X = 不同意
+
+    def _build(self):
+        tk.Label(self, text=EULA_TITLE, bg=BG_APP, fg=FG_TEXT,
+                 font=font(15, "bold"), wraplength=620, justify="left").pack(
+            padx=PAD, pady=(PAD, 6), anchor="w")
+
+        # 底部固定区：勾选框 + 按钮。用 side="bottom" 钉在窗口最底下，
+        # 无论窗口多小都始终可见，不会被中间的文字区域挤掉。
+        bottom = tk.Frame(self, bg=BG_APP)
+        bottom.pack(side="bottom", fill="x", padx=PAD, pady=(0, PAD))
+
+        self._agree_var = tk.BooleanVar(value=False)
+        chk = tk.Checkbutton(bottom, text="我已阅读并同意上述《软件许可协议》",
+                             variable=self._agree_var, bg=BG_APP, fg=FG_DIM,
+                             font=font(11), selectcolor=BG_ELEV,
+                             activebackground=BG_APP, activeforeground=FG_TEXT,
+                             relief="flat", borderwidth=0,
+                             command=self._on_check)
+        chk.pack(anchor="w", pady=(0, 8))
+
+        # 按钮行（用标准 tk.Button，点击最稳，关键商用门禁不能有失手）
+        row = tk.Frame(bottom, bg=BG_APP)
+        row.pack(fill="x")
+        self._agree_btn = tk.Button(row, text="同意并继续使用",
+                                    command=self._on_agree,
+                                    bg=ACCENT, fg=FG_ON_ACCENT,
+                                    font=font(11, "bold"),
+                                    relief="flat", borderwidth=0,
+                                    padx=18, pady=9, state="disabled")
+        self._agree_btn.pack(side="right", padx=(8, 0))
+        tk.Button(row, text="不同意并退出",
+                  command=self._on_decline,
+                  bg=BG_ELEV, fg=FG_TEXT,
+                  font=font(11), relief="flat", borderwidth=0,
+                  padx=18, pady=9).pack(side="right")
+
+        # 协议正文（只读、可滚动）：占满中间的剩余空间，窗口小时靠滚动看完整。
+        box = tk.Frame(self, bg=BG_PANEL, relief="flat")
+        box.pack(fill="both", expand=True, padx=PAD, pady=(0, 8))
+        st = scrolledtext.ScrolledText(box, bg=BG_PANEL, fg=FG_DIM,
+                                       font=font(11), wrap="word",
+                                       relief="flat", borderwidth=0,
+                                       insertbackground=FG_TEXT, padx=10, pady=8)
+        st.pack(fill="both", expand=True)
+        st.insert("1.0", EULA_TEXT)
+        st.configure(state="disabled")
+
+    def _on_check(self):
+        self._agree_btn.configure(
+            state="normal" if self._agree_var.get() else "disabled")
+
+    def _on_agree(self):
+        if not self._agree_var.get():
+            return
+        self.result = "ok"
+        self.destroy()
+
+    def _on_decline(self):
+        self.result = "cancel"
         self.destroy()
 
 
@@ -1766,17 +2220,19 @@ class App(tk.Tk):
         w, h = self.winfo_width(), self.winfo_height()
         self.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2), max(0, (sh - h) // 3)))
 
-        # ---- 商用激活：不再卡启动 ----
-        # 没激活也能打开程序、用「检查更新」/「反馈」。
-        # 有缓存就先信任（离线也能用），后台联网复核；
-        # 没缓存则未激活，点「开始转换」时才会要求激活（可「稍后再说」继续用壳子）。
-        _cached = load_cached_license()
-        self.licensed = bool(
-            _cached and validate_license_format(_cached.get("code", ""))
-        )
-        if self.licensed:
-            threading.Thread(target=self._bg_verify_license,
-                             args=(_cached["code"],), daemon=True).start()
+        # ---- 商用激活：仅 Windows 要求（UOS / Linux 免激活）----
+        # Windows：不卡启动，但转换必须激活；没缓存则点「开始转换」时要求激活。
+        # UOS / Linux：按作者约定不需要激活码，进来即视为已授权，不弹框、不联网复核。
+        if not activation_required():
+            self.licensed = True
+        else:
+            _cached = load_cached_license()
+            self.licensed = bool(
+                _cached and validate_license_format(_cached.get("code", ""))
+            )
+            if self.licensed:
+                threading.Thread(target=self._bg_verify_license,
+                                 args=(_cached["code"],), daemon=True).start()
         self._refresh_license_ui()
 
     def _bg_verify_license(self, code):
@@ -1803,14 +2259,24 @@ class App(tk.Tk):
                 "点「开始转换」可重新输入激活码；检查更新/反馈不受影响。")
 
     def _refresh_license_ui(self):
-        """未激活时把按钮文案改成提示；已激活则正常。"""
+        """未激活时把按钮文案改成提示；已激活则正常。UOS/Linux 免激活，恒为「开始转换」。"""
         try:
-            if getattr(self, "btn_run", None) is None:
+            if not activation_required():
+                if getattr(self, "btn_run", None) is not None:
+                    self.btn_run.set_text("开始转换")
                 return
-            if self.licensed:
-                self.btn_run.set_text("开始转换")
-            else:
-                self.btn_run.set_text("开始转换（需先激活）")
+            if getattr(self, "btn_run", None) is not None:
+                if self.licensed:
+                    self.btn_run.set_text("开始转换")
+                else:
+                    self.btn_run.set_text("开始转换（需先激活）")
+            if getattr(self, "btn_activate", None) is not None:
+                if self.licensed:
+                    self.btn_activate.set_text("已激活 ✓")
+                    self.btn_activate.set_state("disabled")
+                else:
+                    self.btn_activate.set_text("激活")
+                    self.btn_activate.set_state("normal")
         except Exception:
             pass
 
@@ -1820,6 +2286,7 @@ class App(tk.Tk):
         self.wait_window(dlg)
         if dlg.result == "ok":
             save_cached_license(dlg.code)
+            mark_code_consumed(dlg.code)   # 和启动时激活保持一致：记一笔「本机已用」
             self._set_licensed(True, None)
 
     def _build_ui(self):
@@ -1836,6 +2303,11 @@ class App(tk.Tk):
         self.btn_check_update = RoundButton(head, "检查更新", command=self._on_check_update,
                                             kind="ghost", height=30, font_size=10)
         self.btn_check_update.pack(side="right")
+        self.btn_activate = RoundButton(head, "激活", command=self._require_activation,
+                                       kind="ghost", height=30, font_size=10)
+        # UOS / Linux 免激活：不显示「激活」按钮，界面上不出现激活码这回事
+        if activation_required():
+            self.btn_activate.pack(side="right", padx=(0, 8))
 
         card = RoundedPanel(self, bg=BG_ELEV, radius=RADIUS_MD)
         card.pack(fill="x", padx=PAD, pady=6)
@@ -2099,7 +2571,8 @@ class App(tk.Tk):
         self.after(80, self._poll_queue)
 
     def _start(self):
-        if not self.licensed:
+        # UOS / Linux 免激活：不进激活拦截，直接转换
+        if activation_required() and not self.licensed:
             self._require_activation()
             if not self.licensed:
                 return
@@ -2209,7 +2682,10 @@ class App(tk.Tk):
     def _update_thread(self, info, dlg):
         try:
             if getattr(sys, "frozen", False) and sys.platform.startswith("win"):
-                w = info.get("windows") or {}
+                # 架构自适应：当前 exe 是 32 位就下 32 位的包（windows_x86），
+                # 否则下 64 位（windows）。避免“32 位程序更新后变成 64 位”（1.0.28 修复）。
+                _blk = info.get("windows_x86") if _current_exe_is_32bit() else None
+                w = (_blk or info.get("windows") or {})
                 expected = (w.get("sha256") or "").strip().lower()
                 expect_size = int(w.get("size") or 0)
                 # 候选下载地址：urls（多个镜像，程序挑最快）+ url（兼容老清单）+ fallback（官方兜底）
@@ -2233,7 +2709,8 @@ class App(tk.Tk):
                     cands = _order_sources(cands, expect_size=expect_size)
                 except Exception:
                     pass   # 探测失败就按原顺序试，不阻断下载
-                dest = os.path.join(os.path.dirname(sys.executable), "PDFtoTXT_new.exe")
+                # 下载落地到本地应用数据目录（绝不落桌面；见 _update_dir 说明）
+                dest = os.path.join(_update_dir(), "PDFtoTXT_new.exe")
                 got = None
                 last_err = None
                 for idx, (u, label) in enumerate(cands, 1):
@@ -2265,6 +2742,11 @@ class App(tk.Tk):
                         break
                 if got is None:
                     raise RuntimeError("所有下载地址都失败了：" + str(last_err))
+                # 1.0.36：把清单里的期望 sha256 记到对话框上，安装时带给更新助手（%6）做二次校验
+                try:
+                    dlg._expected_sha = expected
+                except Exception:
+                    pass
                 dlg.after_idle(lambda: _safe(lambda: dlg.show_downloaded(dest)))
             else:
                 # 统信 UOS / 其它 Linux：分两种情况
@@ -2292,44 +2774,169 @@ class App(tk.Tk):
         finally:
             self._updating = False
 
-    def _install_update_windows(self, new_exe):
+    def _build_install_bat(self, cur, new, backup, bat, lock):
+        """生成 Windows「更新助手」.bat 内容（抽出来方便单测）。
+
+        商用安全设计（核心：绝不让用户落到“没程序可用”的状态）：
+          * 把当前 exe 移到【系统临时目录 %TEMP% 里的一个备份文件】上当备份，桌面上看不见、也不会被误删；
+          * 再把下载好的新 exe 移过来，并比对文件大小，防复制截断；
+          * 复制/校验失败 -> 进入 rollback，把备份移回原位，保证用户【有能用的旧程序】；
+          * 1.0.36 新增两道保险：
+             ① 复制成功后【再核一遍 sha256】（%6=期望哈希，可空）挡住“下载校验漏掉的损坏”；
+             ② 启动新版本后【等它写“启动成功标记”文件】（%7=标记路径，可空），最多约 67 秒；
+                标记出现=新版本真的跑过了 PyInstaller 自解压、进了 Python（例：zlib -3 解压失败
+                根本到不了 main）；超时没出现=启动失败，自动回滚到旧版本并以 INSTALL_BOOT_FAILED 上报；
+          * 只有“复制成功 + sha 对 + 新版本确实启动成功”后才删备份、启动新程序；
+          * 回滚后用旧程序以 --report-install-error 启动，自动把错误邮件发给作者。
+
+        1.0.27 简化（按用户要求“不建文件夹”）：
+          * 更新助手【不创建任何文件夹】——旧版备份和助手脚本本身都是 %TEMP% 里的单个文件
+            （带随机后缀，互不覆盖），更新完只删这两个文件，绝不 mkdir / rmdir；
+          * 另一个更新助手正在更新（共享锁文件存在）时，先等它更新完（最多约 3 分钟），
+            避免 32 位 / 64 位同时更新抢同一个临时文件导致复制失败、回滚；
+          * bat 不能在自己还活着时删自己，所以清理 bat 用“延后启动的子进程”来做。"""
+        # 兼容性关键（1.0.33）：路径【不】写进 .bat 文件内容，而是改由 Python 调用
+        # cmd 时以「命令行参数」传入（%1=当前exe %2=新exe %3=备份 %4=本bat %5=锁文件
+        # %6=期望sha256(可空) %7=启动成功标记路径(可空)）。
+        # 参数走系统内部的 UTF-16，不会因中文/空格/桌面在非系统盘/32-64 位差异被 cmd 的
+        # 文本编码读歪。这样任何电脑（含你这台路径特殊的中文电脑、以及别人的电脑）都能正常更新。
+        tmpl = (
+            '@echo off\r\n'
+            'chcp 65001 >nul\r\n'
+            'set _PYI_ARCHIVE_FILE=\r\n'
+            'set _PYI_PARENT_PROCESS_LEVEL=\r\n'
+            'set _MEIPASS2=\r\n'
+            ':: 参数：%1=CUR %2=NEW %3=BACKUP %4=BAT %5=LOCK %6=EXPECTED_SHA(可空) %7=BOOT_MARKER(可空)\r\n'
+            'set "WAITN=0"\r\n'
+            ':wait_lock\r\n'
+            'if not exist "%~5" goto got_lock\r\n'
+            'ping -n 3 127.0.0.1 >nul\r\n'
+            'set /a WAITN+=1\r\n'
+            'if %WAITN% LSS 90 goto wait_lock\r\n'
+            ':got_lock\r\n'
+            'echo %~1 > "%~5" 2>nul\r\n'
+            'attrib +h "%~3" >nul 2>&1\r\n'
+            'ping -n 2 127.0.0.1 >nul\r\n'
+            ':rename_old\r\n'
+            'move "%~1" "%~3" >nul 2>&1\r\n'
+            'if not exist "%~3" (\r\n'
+            '    ping -n 2 127.0.0.1 >nul\r\n'
+            '    goto rename_old\r\n'
+            ')\r\n'
+            'for %%I in ("%~2") do set "NEWSZ=%%~zI"\r\n'
+            'set TRYN=0\r\n'
+            ':try_copy\r\n'
+            'move /Y "%~2" "%~1" >nul 2>&1\r\n'
+            'if exist "%~1" goto check_sz\r\n'
+            'goto retry_copy\r\n'
+            ':check_sz\r\n'
+            'for %%I in ("%~1") do set "CURSZ=%%~zI"\r\n'
+            'if "%NEWSZ%"=="%CURSZ%" goto check_sha\r\n'
+            ':retry_copy\r\n'
+            'set /a TRYN+=1\r\n'
+            'if %TRYN% LSS 15 ping -n 2 127.0.0.1 >nul & goto try_copy\r\n'
+            'goto rollback\r\n'
+            ':check_sha\r\n'
+            ':: 1.0.36：复制成功后，再核一遍 sha256（挡住下载校验漏掉的损坏）。%6 为空则跳过。\r\n'
+            'if "%~6"=="" goto verify_sha_skip\r\n'
+            'set "RAW="\r\n'
+            "for /f \"skip=1 tokens=*\" %%L in ('certutil -hashfile \"%~1\" SHA256') do if not defined RAW set \"RAW=%%L\"\r\n"
+            'set "CURHASH=%RAW: =%"\r\n'
+            'if /i "%CURHASH%"=="%~6" goto verify_sha_ok\r\n'
+            'echo PDF2TXT_SHA_MISMATCH > "%TEMP%\\PDFtoTXT_update_failed.txt"\r\n'
+            'goto rollback\r\n'
+            ':verify_sha_ok\r\n'
+            ':verify_sha_skip\r\n'
+            ':: 1.0.36：启动新版本，并等它的“启动成功标记”出现（证明真的跑起来了）\r\n'
+            'if "%~7"=="" (\r\n'
+            '    start "" "%~1"\r\n'
+            '    goto boot_ok\r\n'
+            ')\r\n'
+            'if exist "%~7" del /f /q "%~7" >nul 2>&1\r\n'
+            'start "" "%~1" --boot-marker "%~7"\r\n'
+            'set "BOOTN=0"\r\n'
+            ':wait_boot\r\n'
+            'if exist "%~7" goto boot_ok\r\n'
+            'ping -n 2 127.0.0.1 >nul\r\n'
+            'set /a BOOTN+=1\r\n'
+            'if %BOOTN% LSS 45 goto wait_boot\r\n'
+            'goto rollback_boot\r\n'
+            ':boot_ok\r\n'
+            'attrib -h "%~3" >nul 2>&1\r\n'
+            'del /f /q "%~3"\r\n'
+            'if exist "%~7" del /f /q "%~7" >nul 2>&1\r\n'
+            'if exist "%~5" del /f /q "%~5" >nul 2>&1\r\n'
+            'start "" /B cmd /c "ping -n 2 127.0.0.1 >nul & del /f /q ""%~4"" >nul 2>&1"\r\n'
+            'exit /b 0\r\n'
+            ':rollback_boot\r\n'
+            ':: 新版本启动失败（超时没写启动标记）→ 回滚到上一版本\r\n'
+            'attrib -h "%~3" >nul 2>&1\r\n'
+            'move /Y "%~3" "%~1" >nul 2>&1\r\n'
+            'if exist "%~1" (\r\n'
+            '    if exist "%~7" del /f /q "%~7" >nul 2>&1\r\n'
+            '    start "" "%~1" --report-install-error INSTALL_BOOT_FAILED\r\n'
+            '    goto done\r\n'
+            ')\r\n'
+            'echo PDF2TXT_INSTALL_FAILED_NO_BACKUP > "%TEMP%\\PDFtoTXT_update_failed.txt"\r\n'
+            'goto done\r\n'
+            ':rollback\r\n'
+            'attrib -h "%~3" >nul 2>&1\r\n'
+            'move /Y "%~3" "%~1" >nul 2>&1\r\n'
+            'if exist "%~1" (\r\n'
+            '    start "" "%~1" --report-install-error INSTALL_COPY_FAILED\r\n'
+            '    goto done\r\n'
+            ')\r\n'
+            'echo PDF2TXT_INSTALL_FAILED_NO_BACKUP > "%TEMP%\\PDFtoTXT_update_failed.txt"\r\n'
+            ':done\r\n'
+            'if exist "%~5" del /f /q "%~5" >nul 2>&1\r\n'
+            'start "" /B cmd /c "ping -n 2 127.0.0.1 >nul & del /f /q ""%~4"" >nul 2>&1"\r\n'
+            'exit /b 0\r\n'
+        )
+        return tmpl
+
+    def _install_update_windows(self, new_exe, expected_sha="", marker_path=""):
         """下载完成后：写个助手脚本，关掉自己，由助手在程序完全退出（释放文件锁）后，
         把新 exe 替换上来并重启新版本。助手窗口隐藏，不会闪；路径全用绝对路径，
-        不依赖工作目录。"""
+        不依赖工作目录。助手相关的临时文件都放在【系统临时目录 %TEMP%】里、且都是单个文件
+        （不建任何文件夹）：旧版备份 + 助手脚本本身各带随机后缀，桌面上看不见、互不覆盖，
+        更新完只删这两个文件，绝不 mkdir / rmdir。若替换失败，助手会自动回滚到旧版本并邮件通知作者。
+
+        1.0.36：额外把「期望 sha256」和「启动成功标记路径」也作为参数传给助手（%6/%7），
+        助手会先复核 sha256、再等新版本启动并写标记，超时则自动回滚。"""
         cur = os.path.abspath(sys.executable)
-        d = os.path.dirname(cur)
-        bat = os.path.join(d, "_pdf2txt_update.bat")
-        old = os.path.join(d, "_pdf2txt_old.exe")
         new = os.path.abspath(new_exe)
-        cur_s = cur.replace("/", "\\")
-        old_s = old.replace("/", "\\")
-        new_s = new.replace("/", "\\")
-        bat_s = bat.replace("/", "\\")
+        d = os.path.dirname(cur)
+        # 所有临时文件都放在 %TEMP%，都是单个文件、带随机后缀，不创建任何文件夹：
+        suffix = secrets.token_hex(4)
+        backup = os.path.join(tempfile.gettempdir(), "PDFtoTXT旧版本备份_" + suffix + ".exe")
+        bat = os.path.join(tempfile.gettempdir(), "PDFtoTXT更新助手_" + suffix + ".bat")
+        # 共享锁文件放在系统临时目录：另一个助手正在更新时，本助手会在 bat 开头等它更新
+        # 完，自己用完再删除，避免两个助手同时改动桌面上程序。
+        lock = os.path.join(tempfile.gettempdir(), "PDFtoTXT更新锁.lock")
+        # 1.0.36：启动成功标记（新版本 main 启动成功后写这个文件，助手靠它判断“真的跑起来了”）
+        if not marker_path:
+            marker_path = os.path.join(tempfile.gettempdir(), "PDFtoTXT启动标记_" + suffix + ".tmp")
         try:
-            # 用 UTF-8 BOM + chcp 65001，确保中文路径（如 王浩然）在 cmd 里不会被读错
-            with open(bat, "w", encoding="utf-8-sig") as f:
-                f.write('@echo off\r\n')
-                f.write('chcp 65001 >nul\r\n')
-                f.write('if exist "%s" del "%s"\r\n' % (old_s, old_s))  # 清掉上次残留
-                f.write('timeout /t 1 /nobreak >nul\r\n')        # 等本程序退出、释放文件锁
-                f.write(':retry\r\n')
-                f.write('rename "%s" "_pdf2txt_old.exe" >nul 2>&1\r\n' % cur_s)
-                f.write('if exist "%s" goto moved\r\n' % old_s)
-                f.write('goto retry\r\n')
-                f.write(':moved\r\n')
-                f.write('move /Y "%s" "%s" >nul\r\n' % (new_s, cur_s))
-                f.write('start "" "%s"\r\n' % cur_s)
-                f.write('del "%s"\r\n' % old_s)
-                f.write('del "%s"\r\n' % bat_s)
+            # 纯 ASCII 内容，用无 BOM 的 utf-8 写入，避免 BOM 让首行 @echo off 失效
+            with open(bat, "w", encoding="utf-8") as f:
+                f.write(self._build_install_bat(cur, new, backup, bat, lock))
             si = subprocess.STARTUPINFO()
             si.dwFlags = subprocess.STARTF_USESHOWWINDOW
             si.wShowWindow = 0   # 隐藏助手的控制台窗口
             # 用新进程组 + 关闭继承的句柄，保证助手不随本程序一起死
-            subprocess.Popen(["cmd.exe", "/c", bat],
+            # 1.0.33：把 5 个路径作为命令行参数传给 bat（%1~%5），避免中文/特殊路径
+            # 写进 bat 文件内容被不同电脑的 cmd 编码读歪。参数走系统 UTF-16，全平台兼容。
+            # 1.0.36：再加 %6=期望 sha256、%7=启动成功标记路径。
+            subprocess.Popen(["cmd.exe", "/c", bat, cur, new, backup, bat, lock,
+                              expected_sha, marker_path],
                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-                            startupinfo=si, close_fds=True)
+                            startupinfo=si, close_fds=True,
+                            env=_update_spawn_env())
         except Exception:
-            open_path(d)
+            try:
+                open_path(d)
+            except Exception:
+                pass
             return
         self.quit()
         sys.exit(0)
@@ -2337,14 +2944,14 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
     # 统信 UOS / Linux 的手动点击更新
     # ------------------------------------------------------------------
-    def _install_update(self, new_path, mode="win"):
+    def _install_update(self, new_path, mode="win", expected_sha="", marker_path=""):
         """「安装并更新」按钮总入口：按平台分派。"""
         if mode == "linux_bin":
             self._install_update_linux_binary(new_path)
         elif mode == "linux_src":
             self._install_update_linux_source(new_path)
         else:
-            self._install_update_windows(new_path)
+            self._install_update_windows(new_path, expected_sha, marker_path)
 
     def _download_and_install_linux(self, dl, dlg, is_binary):
         """Linux / UOS 专用：挑最快源下载（带 sha256 校验），下载完交给对话框等用户点安装。
@@ -2354,7 +2961,7 @@ class App(tk.Tk):
         expected = (dl.get("sha256") or "").strip().lower()
         expect_size = int(dl.get("size") or 0)
         if is_binary:
-            dest = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "PDFtoTXT_new")
+            dest = os.path.join(_update_dir(), "PDFtoTXT_new")
         else:
             dest = os.path.join(tempfile.gettempdir(), "pdf2txt_source.tar.gz")
         got = self._linux_download(dl, dlg, expect_size, dest)
@@ -2446,7 +3053,8 @@ class App(tk.Tk):
                 f.write('chmod +x "%s"\n' % cur)
                 f.write('exec "%s"\n' % cur)               # 重启新版本
             os.chmod(helper, 0o755)
-            subprocess.Popen(["bash", helper], start_new_session=True)
+            subprocess.Popen(["bash", helper], start_new_session=True,
+                             env=_update_spawn_env())
         except Exception:
             open_path(d)
             return
@@ -2466,7 +3074,8 @@ class App(tk.Tk):
                 f.write('cd "%s"\n' % d)
                 f.write('exec "%s" "%s"\n' % (cur, script))  # 以原方式重启
             os.chmod(helper, 0o755)
-            subprocess.Popen(["bash", helper], start_new_session=True)
+            subprocess.Popen(["bash", helper], start_new_session=True,
+                             env=_update_spawn_env())
         except Exception:
             open_path(d)
             return
@@ -2506,36 +3115,38 @@ def _run_headless(argv):
                 pass
         elif a == "--headless":
             continue
-    # 商用激活（无界面模式同样需要授权）
-    cached = load_cached_license()
-    if cached and validate_license_format(cached.get("code", "")):
-        try:
-            r = verify_license_online(cached["code"])
-            if r.get("status") == "revoked":
-                print("该激活码已被吊销，无法使用。")
-                return 1
-            if r.get("status") not in ("ok",):
-                print("本地激活状态异常，请重新激活（--code <码>）。")
-                return 1
-        except Exception:
-            pass  # 联网失败：离线信任本地缓存
-    else:
-        code = args.get("code")
-        if code:
+    # 商用激活（UOS / Linux 免激活；Windows 无界面模式同样需要授权）
+    if activation_required():
+        cached = load_cached_license()
+        if cached and validate_license_format(cached.get("code", "")):
             try:
-                r = activate_license_online(code)
-            except Exception as e:
-                print("联网激活失败：", e)
-                return 1
-            if r.get("status") == "ok":
-                save_cached_license(code)
-                print("激活成功。")
-            else:
-                print("激活失败：", r.get("status"))
-                return 1
+                r = verify_license_online(cached["code"])
+                if r.get("status") == "revoked":
+                    print("该激活码已被吊销，无法使用。")
+                    return 1
+                # 'ok' 或 'used'（已激活过、云端已挪到 used）都算授权，不锁自己这台机器
+                if r.get("status") not in ("ok", "used"):
+                    print("本地激活状态异常，请重新激活（--code <码>）。")
+                    return 1
+            except Exception:
+                pass  # 联网失败：离线信任本地缓存
         else:
-            print("未激活。请先激活：--code <你的激活码>")
-            return 1
+            code = args.get("code")
+            if code:
+                try:
+                    r = activate_license_online(code)
+                except Exception as e:
+                    print("联网激活失败：", e)
+                    return 1
+                if r.get("status") == "ok":
+                    save_cached_license(code)
+                    print("激活成功。")
+                else:
+                    print("激活失败：", r.get("status"))
+                    return 1
+            else:
+                print("未激活。请先激活：--code <你的激活码>")
+                return 1
     if not args["in"]:
         print("用法: pdf2txt --headless --in 文件.pdf [--out 输出.txt] [--mode image|text]")
         return 2
@@ -2576,11 +3187,102 @@ def _warn_stale_copy():
         pass
 
 
+def _run_install_error_report(argv):
+    """安装更新失败、回滚后，由更新助手用【旧程序】启动本模式：
+    自动把错误邮件发给作者，并弹窗安抚用户（已恢复、可正常使用、已反馈）。"""
+    token = ""
+    if "--report-install-error" in argv:
+        try:
+            i = argv.index("--report-install-error")
+            if i + 1 < len(argv):
+                token = argv[i + 1]
+        except Exception:
+            pass
+    reasons = {
+        "INSTALL_COPY_FAILED": "更新时复制或校验新程序文件失败，已自动回滚到上一版本。",
+        "INSTALL_BOOT_FAILED": "更新后新版本启动失败，已自动回滚到上一版本。",
+        "INSTALL_NO_BACKUP": "更新失败且无法恢复旧版本，请重新下载安装。",
+    }
+    reason = reasons.get(token, "更新到新版本时出现未知严重错误，已尝试回滚。")
+    # 先把错误自动邮件给作者（不弹任何第三方软件，不含用户文件）
+    try:
+        import feedback
+        feedback.send_feedback(
+            "【PDFtoTXT 安装更新失败】\n原因：%s\n"
+            "（用户程序已自动回滚到上一可用版本；本邮件不含任何用户文件内容）" % reason,
+            version=APP_VERSION, include_errors=True,
+            subject="PDFtoTXT 安装更新失败告警（v%s）" % (APP_VERSION or "未知"))
+    except Exception:
+        pass
+    # 给用户一个圆滑、安心的说明，而不是吓人的报错
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo(
+            "更新遇到问题，已自动恢复",
+            "更新到新版本时遇到了一点小问题。\n\n"
+            "我们已经自动帮你把程序恢复到了上一个可用的版本，现在可以照常使用，"
+            "你的激活状态和文件都不会受影响。\n\n"
+            "相关情况已经自动反馈给开发者，我们会尽快处理。\n"
+            "你可以稍后重新点「检查更新」再试一次，或者直接到官网下载最新版。")
+        root.destroy()
+    except Exception:
+        pass
+    return 0
+
+
+def _write_boot_marker(argv):
+    """1.0.36：更新助手用「启动成功标记」确认新版本真的跑起来了。
+
+    PyInstaller 自解压失败（例如 zlib -3）会卡在引导阶段、根本到不了 main()，
+    所以只要本函数被调到（说明已进入 Python、解包成功）就等于“新版本启动成功”。
+    仅当本次启动带了 --boot-marker <path>（只有更新助手会带这个参数）时才写文件。"""
+    try:
+        if "--boot-marker" in argv:
+            i = argv.index("--boot-marker")
+            if i + 1 < len(argv):
+                p = argv[i + 1]
+                if p:
+                    with open(p, "w", encoding="utf-8") as f:
+                        f.write("ok")
+    except Exception:
+        pass
+
+
 def main():
     if "--headless" in sys.argv:
+        # 无界面模式同样需要先同意过协议（商用要求）
+        if not _eula_is_accepted():
+            sys.stderr.write(
+                "请先以图形界面运行一次本软件，并同意《软件许可协议》后，再使用 --headless 模式。\n")
+            sys.exit(2)
         sys.exit(_run_headless(sys.argv))
+    if "--report-install-error" in sys.argv:
+        sys.exit(_run_install_error_report(sys.argv))
+    # 1.0.36：若是更新助手启动的新版本，先写“启动成功标记”（证明已越过 PyInstaller 解压、进了 Python）
+    _write_boot_marker(sys.argv)
     feedback.install_error_capture(APP_VERSION)   # 出错自动记录并询问是否发邮件
+
+    # 出错且用户同意后，打开「反馈」弹窗并预填报错内容（可在弹窗里留邮箱让作者回复）
+    def _open_feedback_dialog(crash):
+        root = getattr(tk, "_default_root", None)
+        if root is None:
+            feedback.send_feedback_bg("", crash=crash)  # 程序还没起来，退而求其次后台发
+            return
+        FeedbackDialog(root, APP_VERSION, prefill=crash)
+    feedback.set_dialog_opener(_open_feedback_dialog)
     _warn_stale_copy()
+
+    # ---- 首次使用协议（商用）：没同意过就弹，不同意直接退出 ----
+    if not _eula_is_accepted():
+        dlg = EulaDialog()
+        dlg.mainloop()
+        if dlg.result != "ok":
+            sys.exit(0)
+        _eula_save_accepted()
+
     app = App()
     app.mainloop()
 

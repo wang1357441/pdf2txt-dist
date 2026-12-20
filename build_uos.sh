@@ -67,6 +67,8 @@ pyinstaller --noconfirm --clean \
     --hidden-import rapidocr_onnxruntime \
     --hidden-import cv2 \
     --hidden-import pypdfium2 \
+    --hidden-import signing \
+    --hidden-import cryptography \
     --add-data "app.png:." \
     --add-data "app.ico:." \
     pdf2txt.py

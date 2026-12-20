@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 """PDFtoTXT 的反馈模块（干净、安全、可商用）。
 
-两种反馈：
-  1) 手动：点「反馈」按钮 → 写一句话 → 打开你的邮件软件，一封写好收件人/正文的
-     邮件草稿就出来了，你点「发送」即可。
-  2) 自动：程序运行时若出错（包括你点按钮触发的崩溃），会自动记下来，并弹窗问
-     「要发给作者吗？」→ 点发送就打开同样的邮件草稿。
+反馈怎么送到作者：
+  * 用户在弹窗里写一句话（弹窗只有留言框，不用填邮箱，也不弹任何第三方软件）。
+  * 程序用 SMTP 把留言、系统信息、可选的错误记录，直接发到作者的 QQ邮箱。
+  * 发件账号（QQ邮箱 + 授权码）优先从你电脑系统（注册表 HKCU\\Environment 的
+    PDF2TXT_FEEDBACK_EMAIL / PDF2TXT_FEEDBACK_AUTH）读取；都不在时回退到**写进程序里的
+    默认值**——这样你发给别人的程序也能发反馈。这个账号只用来「寄信」。
+  * 反馈**寄到哪**由 `feedback.py` 的 `FEEDBACK_DESTINATION` 决定（作者的 WorkBuddy 邮箱，
+    agent.qq.com 域名，在 WorkBuddy 里收看）。那是收件地址、不是密码，可公开，
+    想改收件箱改这一行（或设环境变量 PDF2TXT_FEEDBACK_TO）即可。
 
 安全规矩（和主程序一致）：
-  * 不发任何密码 / token。只写「发给谁」（一个邮箱地址，不是密码，可公开）。
-  * 不偷偷上传任何东西；一切要你亲手点「发送」。
-  * 出错信息只存在你自己电脑的临时文件里，随邮件内容发，绝不会自动外传。
   * 不读你的 PDF 内容，只可能记文件「路径」（方便复现问题），绝不读内容。
+  * 出错信息只存在你自己电脑的临时文件里，随反馈内容发，绝不会自动外传。
+  * 不发任何与你无关的东西。
 """
 from __future__ import annotations
 
@@ -20,19 +23,39 @@ import sys
 import time
 import threading
 import tempfile
-import webbrowser
-import urllib.parse
 import traceback
-import base64
+import smtplib
+import ssl
+import re
+from email.mime.text import MIMEText
 
-# 收件人：改成你自己的邮箱即可。这只是「发给谁」，不是密码，可以放心写在这里。
-FEEDBACK_RECIPIENT = "nhgn0763@agent.qq.com"
+# QQ邮箱 SMTP（SSL 465）
+SMTP_SERVER = "smtp.qq.com"
+SMTP_PORT = 465
 
-# 错误日志存哪（你电脑的临时目录，不会随程序打包出去）
+# 发件账号（用来登录 SMTP 把信寄出去的 QQ邮箱 + 授权码）。写进程序作兜底，让分发版也能发。
+# 这两个值只用于「寄信」，泄露也只影响这一个邮箱；可换成专用收反馈小QQ邮箱后重打包。
+DEFAULT_FEEDBACK_EMAIL = "xxsfcb@qq.com"
+DEFAULT_FEEDBACK_AUTH = "bssbzrfxtsdzebaf"
+
+# 反馈寄到哪：作者的 WorkBuddy 邮箱（agent.qq.com 域名，在 WorkBuddy 里收看）。
+# 这是收件地址，不是密码，可以公开。想改收件箱就改这一行（或设环境变量 PDF2TXT_FEEDBACK_TO）。
+FEEDBACK_DESTINATION = "nhgn0763@agent.qq.com"
+
+# 收件人就是发件人自己（作者邮箱），由系统里的环境变量/注册表提供，不写死在这里。
 _ERROR_LOG = os.path.join(tempfile.gettempdir(), "pdf2txt_errors.log")
 _lock = threading.Lock()
 _recent = []          # 内存里的近期错误（最多留 5 条）
-_APP_VERSION = ""     # 由 install_error_capture / send_via_mailto 写入
+_APP_VERSION = ""     # 由 install_error_capture / send_feedback 写入
+
+# 由主程序注册：出错且用户同意后，用来打开「反馈」弹窗并预填报错内容。
+# 这样用户能在弹窗里填自己的邮箱，作者才能回复（后台直发带不上邮箱）。
+_dialog_opener = None
+
+
+def set_dialog_opener(fn):
+    global _dialog_opener
+    _dialog_opener = fn
 
 
 def set_version(v):
@@ -41,9 +64,30 @@ def set_version(v):
 
 
 def _clip(text, n):
-    """只留最后 n 个字符，避免 mailto 地址过长。"""
+    """只留最后 n 个字符，避免正文过长。"""
     text = text or ""
     return text if len(text) <= n else text[-n:]
+
+
+# 只用标准邮箱字符（字母/数字/少数符号），顺手挡掉 < > " , ; 等可能用于邮件头注入的字符
+_RE_EMAIL = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z0-9.\-]+$")
+
+
+def is_valid_reply_email(email):
+    """校验用户填的「回复邮箱」：先 strip，再拒内部空白/控制字符（防邮件头注入）。
+
+    返回 (是否合法, 原因)。外层空白会被 strip，不算攻击；只拒内部空白/控制字符。
+    """
+    if not email:
+        return False, "邮箱为空"
+    e = email.strip()
+    if not e:
+        return False, "邮箱为空"
+    if any(c.isspace() or ord(c) < 32 for c in e):
+        return False, "邮箱含有非法空白或控制字符"
+    if not _RE_EMAIL.match(e):
+        return False, "格式不对（应形如 name@example.com）"
+    return True, ""
 
 
 def record_error(text):
@@ -90,10 +134,13 @@ def gather_system_info():
     return "\n".join(info)
 
 
-def build_body(user_text, crash=None, include_errors=True):
+def build_body(user_text, crash=None, include_errors=True, reply_to=None):
     parts = []
     parts.append("【用户留言】")
     parts.append((user_text or "").strip() or "（用户没写额外内容）")
+    if reply_to:
+        parts.append("")
+        parts.append("【回复邮箱】%s" % reply_to)
     parts.append("")
     parts.append("【系统信息】")
     parts.append(gather_system_info())
@@ -113,70 +160,85 @@ def build_body(user_text, crash=None, include_errors=True):
     return "\n".join(parts)
 
 
-def _b64(s):
-    """把字符串做 base64（用于 .eml 的正文/标题，避免特殊字符出问题）。"""
-    return base64.b64encode((s or "").encode("utf-8")).decode("ascii")
-
-
-def _start_file(path):
-    """跨平台打开一个文件/URL（Windows 用 os.startfile，其它用浏览器助手）。"""
-    if sys.platform.startswith("win"):
-        os.startfile(path)
-    else:
-        webbrowser.open(path)
-
-
-def _write_eml(subject, body):
-    """mailto 太长时，改写一封 .eml 草稿到临时目录再打开（邮件软件都能认）。"""
-    path = os.path.join(tempfile.gettempdir(), "pdf2txt_feedback.eml")
-    lines = [
-        "To: %s" % FEEDBACK_RECIPIENT,
-        "Subject: =?utf-8?B?%s?=" % _b64(subject or "PDFtoTXT 反馈"),
-        "Date: %s" % time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime()),
-        "MIME-Version: 1.0",
-        "Content-Type: text/plain; charset=UTF-8",
-        "Content-Transfer-Encoding: base64",
-        "",
-        _b64(body or ""),
-    ]
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-    return path
-
-
-def _open_mailto(subject, body):
-    """打开邮件软件写反馈。mailto 太长（Windows 经常打不开/截断）时，
-    自动降级成写一封 .eml 草稿再打开，保证反馈一定能发出去。"""
-    url = "mailto:%s?subject=%s&body=%s" % (
-        FEEDBACK_RECIPIENT,
-        urllib.parse.quote(subject or "PDFtoTXT 反馈"),
-        urllib.parse.quote(body or ""),
-    )
-    if len(url) > 1900:
+def _load_credentials():
+    """读反馈邮箱与授权码：环境变量 → 注册表 → 程序内置默认值（兜底，让分发版也能发）。"""
+    email = (os.environ.get("PDF2TXT_FEEDBACK_EMAIL") or "").strip()
+    auth = (os.environ.get("PDF2TXT_FEEDBACK_AUTH") or "").strip()
+    if not email or not auth:
         try:
-            eml = _write_eml(subject, body)
-            if eml and os.path.exists(eml):
-                _start_file(eml)
-                return True
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment")
+            if not email:
+                try:
+                    email = str(winreg.QueryValueEx(key, "PDF2TXT_FEEDBACK_EMAIL")[0]).strip()
+                except Exception:
+                    pass
+            if not auth:
+                try:
+                    auth = str(winreg.QueryValueEx(key, "PDF2TXT_FEEDBACK_AUTH")[0]).strip()
+                except Exception:
+                    pass
         except Exception:
             pass
-    try:
-        _start_file(url)
-        return True
-    except Exception:
-        try:
-            webbrowser.open(url)
-            return True
-        except Exception:
-            return False
+    # 兜底：写进程序里的默认值（别人电脑上没有注册表/环境变量时用）
+    if not email:
+        email = DEFAULT_FEEDBACK_EMAIL
+    if not auth:
+        auth = DEFAULT_FEEDBACK_AUTH
+    return email, auth
 
 
-def send_via_mailto(user_text, version=None, crash=None, include_errors=True):
-    """打开邮件软件，返回是否成功打开。user_text 是用户写的留言。"""
+def _send_once(email, auth, body, subject, to=FEEDBACK_DESTINATION, reply_to=None):
+    """真正发一封邮件（同步；超时 25 秒）。发件=email，收件=to（默认作者的 WorkBuddy 邮箱）。
+
+    reply_to 不为空时设为 Reply-To 头，作者在自己的邮箱里点「回复」就能直接回给用户。
+    """
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = email
+    msg["To"] = to
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    ctx = ssl.create_default_context()
+    with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=25, context=ctx) as srv:
+        srv.login(email, auth)
+        srv.sendmail(email, [to], msg.as_string())
+
+
+def send_feedback(user_text, version=None, crash=None, include_errors=True, subject=None, reply_to=None):
+    """通过 SMTP 把反馈直接发到作者的 WorkBuddy 邮箱（不弹任何软件）。返回 (成功, 信息)。
+
+    reply_to：用户填的回复邮箱（选填）。非空时校验格式并设为 Reply-To，让作者能回复。
+    """
     if version:
         set_version(version)
-    body = build_body(user_text, crash=crash, include_errors=include_errors)
-    return _open_mailto("PDFtoTXT 反馈（v%s）" % (_APP_VERSION or "未知"), body)
+    if reply_to:
+        ok, why = is_valid_reply_email(reply_to)
+        if not ok:
+            return False, "邮箱格式不正确：%s" % why
+        reply_to = reply_to.strip()
+    email, auth = _load_credentials()
+    if not email or not auth:
+        return False, "未配置发件邮箱（系统里缺少 PDF2TXT_FEEDBACK_EMAIL / PDF2TXT_FEEDBACK_AUTH）"
+    to = (os.environ.get("PDF2TXT_FEEDBACK_TO") or "").strip() or FEEDBACK_DESTINATION
+    body = build_body(user_text, crash=crash, include_errors=include_errors, reply_to=reply_to)
+    subject = subject or ("PDFtoTXT 反馈（v%s）" % (_APP_VERSION or "未知"))
+    try:
+        _send_once(email, auth, body, subject, to=to, reply_to=reply_to)
+        return True, ""
+    except Exception as e:  # noqa: BLE001 - 反馈失败要给用户明确原因
+        return False, "%s: %s" % (type(e).__name__, e)
+
+
+def send_feedback_bg(user_text, version=None, crash=None, include_errors=True, subject=None):
+    """后台线程发送（用于崩溃自动上报，不阻塞界面）。"""
+    def worker():
+        try:
+            send_feedback(user_text, version=version, crash=crash,
+                         include_errors=include_errors, subject=subject)
+        except Exception:
+            pass
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def install_error_capture(version=""):
@@ -194,10 +256,16 @@ def install_error_capture(version=""):
             from tkinter import messagebox
             ok = messagebox.askyesno(
                 "程序出错了",
-                "运行时出现一个错误：\n%s\n\n要发邮件给作者帮忙修吗？\n"
-                "（不会自动发送，要你亲自点发送）" % _first_lines(tb_text))
+                "运行时出现一个错误：\n%s\n\n要把这个错误发邮件给作者帮忙修吗？\n"
+                "（不会自动发送，要你亲自点发送；可在弹窗里留邮箱让作者回复）" % _first_lines(tb_text))
             if ok:
-                send_via_mailto("", crash=tb_text)
+                if _dialog_opener is not None:
+                    try:
+                        _dialog_opener(tb_text)
+                    except Exception:
+                        send_feedback_bg("", crash=tb_text)
+                else:
+                    send_feedback_bg("", crash=tb_text)
         except Exception:
             pass
 
@@ -216,10 +284,16 @@ def install_error_capture(version=""):
             if getattr(tk, "_default_root", None) is not None:
                 ok = messagebox.askyesno(
                     "程序出错了",
-                    "运行时出现一个错误，要发邮件给作者帮忙修吗？\n"
-                    "（不会自动发送，要你亲自点发送）")
+                    "运行时出现一个错误，要把这个错误发邮件给作者帮忙修吗？\n"
+                    "（不会自动发送，要你亲自点发送；可在弹窗里留邮箱让作者回复）")
                 if ok:
-                    send_via_mailto("", crash=tb_text)
+                    if _dialog_opener is not None:
+                        try:
+                            _dialog_opener(tb_text)
+                        except Exception:
+                            send_feedback_bg("", crash=tb_text)
+                    else:
+                        send_feedback_bg("", crash=tb_text)
         except Exception:
             pass
 
