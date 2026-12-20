@@ -27,6 +27,23 @@ echo "==> 升级 pip 并安装依赖"
 pip install --upgrade pip
 pip install -r requirements.txt
 
+echo "==> 自检 0：确认 conda 的 libstdc++ 是 glibc ≤2.28 老版本（UOS 能跑的关键）"
+LIBCXX="$(dirname "$(dirname "$(command -v python3)")")/lib/libstdc++.so.6"
+if [ -f "$LIBCXX" ]; then
+  LIBCXX_GLIBC=$(objdump -T "$LIBCXX" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+  echo "  libstdc++ 路径: $LIBCXX"
+  echo "  最高 GLIBC 需求 = ${LIBCXX_GLIBC:-（无）}"
+  python3 - "$LIBCXX_GLIBC" <<'PY'
+import sys
+v = sys.argv[1] if len(sys.argv) > 1 else ""
+if v and tuple(int(x) for x in v.split(".")) > (2, 28):
+    sys.exit("  !! 失败：libstdc++ 需要 GLIBC_%s > 2.28，UOS 20 跑不了，必须把 libstdcxx 锁回 12.x" % v)
+print("  OK：libstdc++ glibc 需求 %s ≤ 2.28，UOS 20 兼容" % (v or "（无）"))
+PY
+else
+  echo "  !! 警告：找不到 conda libstdc++.so.6，跳过"
+fi
+
 echo "==> 构建期固化离线开关（OFFLINE_SECURE = True）+ 排除联网模块"
 python3 - <<'PY'
 src = open('pdf2txt.py', encoding='utf-8').read()
