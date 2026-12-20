@@ -37,9 +37,9 @@ jobs:
           bash /tmp/miniforge.sh -b -p "$HOME/conda"
           "$HOME/conda/bin/conda" --version
 
-      - name: 装 Python 3.10 + tkinter
+      - name: 装 Python 3.11 + tkinter（3.11 才能配最新 pip）
         run: |
-          "$HOME/conda/bin/conda" install -y -c conda-forge python=3.10 tk
+          "$HOME/conda/bin/conda" install -y -c conda-forge python=3.11 tk
 
       - name: 在 ARM 机器上打包出单个文件（含 glibc 自检）
         run: |
