@@ -41,7 +41,7 @@ jobs:
           # 额外装 xorg-libx11：tk 图形界面要 libX11/libXau，conda 提供 2.17 版；
           # 否则 PyInstaller 会把系统 /usr/lib 的 libX11（glibc 2.34）打进产物。
           CONDA_OVERRIDE_GLIBC=2.17 "$HOME/conda/bin/conda" install -y -c conda-forge \
-            python=3.11 tk xorg-libx11 xorg-libxau xorg-libxcb xorg-libxdmcp xorg-libxext
+            python=3.11 tk xorg-libx11 xorg-libxau libxcb xorg-libxdmcp xorg-libxext
 
       - name: 构建离线安全版单文件（含 glibc 自检 + 启动自检）
         run: |
