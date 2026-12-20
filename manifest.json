@@ -30,8 +30,13 @@
       "url": "https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/pdf2txt_source.tar.gz",
       "sha256": "7d1d22faabed35161a630ec7d853e675438e472a409f06fc5d58ce584f1e467d",
       "size": 65190
+    },
+    "binary": {
+      "url": "https://github.com/wang1357441/pdf2txt-dist/releases/download/v1.0.37/PDFtoTXT_linux_aarch64",
+      "sha256": "5fc936a91b5fb39b8f459788079f67df922d615f69bfd635814409973f11d036",
+      "size": 121419416
     }
   },
-  "signature": "gSNZQI/aFz1hFzEFrGk1KTUwPQjd3X25Lstvn7s5eQyPLOmmgSgYtr42QYU6A6GGU7pJbdO21/zwpyDZWh7xCw==",
+  "signature": "sJ4B2eYA8xEJuiIdPKJ70fHpsw03Jomn76NkpVGVjheJxWQpjy4GmQYn/AVGoKe25WTe2v61UmT51OEBp4myDA==",
   "key_id": "default"
 }
