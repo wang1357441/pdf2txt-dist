@@ -100,7 +100,6 @@ pyinstaller --noconfirm --clean \
     --hidden-import rapidocr_onnxruntime \
     --hidden-import cv2 \
     --hidden-import pypdfium2 \
-    --hidden-import cryptography \
     --exclude-module feedback \
     --exclude-module smtplib \
     --exclude-module signing \
